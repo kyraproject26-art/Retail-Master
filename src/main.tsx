@@ -34,22 +34,49 @@ function lockBrowserZoom(): void {
   document.addEventListener('gesturechange', blockGesture, { passive: false });
   document.addEventListener('gestureend', blockGesture, { passive: false });
 
-  // Block multi-touch pinch zoom on Android/iOS
+  // Block multi-touch pinch zoom on Android/iOS (never block 1-finger scrolling)
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchMoved = false;
+
+  document.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 1) {
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
+        touchMoved = false;
+      } else {
+        touchMoved = true;
+      }
+    },
+    { passive: true },
+  );
+
   document.addEventListener(
     'touchmove',
     (e) => {
       if (e.touches.length > 1) {
         e.preventDefault();
+        return;
+      }
+      if (e.touches.length === 1) {
+        const dx = Math.abs(e.touches[0].clientX - touchStartX);
+        const dy = Math.abs(e.touches[0].clientY - touchStartY);
+        if (dx > 8 || dy > 8) {
+          touchMoved = true;
+        }
       }
     },
     { passive: false },
   );
 
-  // Block double-tap zoom on touch devices while preserving normal taps/clicks
+  // Block double-tap zoom only on stationary taps (never interrupt swipe scrolling)
   let lastTouchEnd = 0;
   document.addEventListener(
     'touchend',
     (e) => {
+      if (touchMoved) return;
       const now = Date.now();
       const target = e.target as HTMLElement | null;
       const isInteractive = target?.closest('input, select, textarea, button, a, label');
