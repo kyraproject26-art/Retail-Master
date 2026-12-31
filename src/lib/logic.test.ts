@@ -61,7 +61,17 @@ import {
   resolveActiveStoreId,
   verifyLogoPassword,
 } from './securityHelpers';
-import type { ActiveCashierSession, CashEntry, Product, RestockRecord, Shift, StockOpnameRecord, StoreSettings, SyncQueueItem, Transaction, User } from '../types';
+import {
+  buildSnapshotOperations,
+  mapCashEntry,
+  mapCashier,
+  mapOpname,
+  mapProduct,
+  mapStoreProfileFields,
+  mapTransaction,
+  planSnapshotWrites,
+} from './cloudSyncHelpers';
+import type { ActiveCashierSession, CashEntry, Customer, Product, RestockRecord, Shift, StockOpnameRecord, StoreSettings, SyncQueueItem, Transaction, User } from '../types';
 
 test('Two-way margin calculator matches user spec (Rp 10.000 -> Rp 12.500 = Rp 2.500 / 25%)', () => {
   const fromPrices = calculateMarginFromPrices(10000, 12500);
@@ -586,4 +596,237 @@ test('Security helpers verify logo password hash, normalize emailKey, and resolv
   assert.equal(resolveActiveStoreId('uid_own', 'store_owner_123'), 'store_owner_123');
 });
 
+test('Cloud sync helpers sanitize blank strings, short usernames, invalid enums, and opname undefined values', () => {
+  const storeFields = mapStoreProfileFields('', {
+    storeName: '   ',
+    storeAddress: 'Jl. A',
+    storePhone: '0812',
+    receiptFooter: 'Thanks',
+    taxEnabled: false,
+    taxRate: 150,
+    defaultPaperSize: 'weird' as StoreSettings['defaultPaperSize'],
+    openingCashBalance: 0,
+    openingBankBalance: 0,
+    syncEndpointUrl: '',
+    syncApiToken: '',
+    syncMode: 'firebase',
+    autoFocusScanner: true,
+    theme: 'sepia' as StoreSettings['theme'],
+  });
+  assert.equal(storeFields.ownerEmail, 'admin@local');
+  assert.equal(storeFields.storeName, 'Retail Master');
+  assert.equal(storeFields.taxRate, 100);
+  assert.equal(storeFields.defaultPaperSize, '58mm');
+  assert.equal(storeFields.theme, 'light');
 
+  const p = mapProduct('owner_1', {
+    id: 'prd bad!',
+    barcode: '123',
+    name: '',
+    category: '  ',
+    unit: '',
+    costPrice: -5,
+    sellPrice: 1000,
+    stock: 2,
+    minStock: 1,
+    tiers: [],
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(p.id, 'prd_bad_');
+  assert.equal(p.name, 'Produk');
+  assert.equal(p.category, 'Umum');
+  assert.equal(p.unit, 'Pcs');
+  assert.equal(p.costPrice, 0);
+
+  const cashierEmpty = mapCashier('owner_1', {
+    id: 'u1',
+    username: '',
+    name: '   ',
+    role: 'cashier',
+    passwordHash: 'abc',
+    salt: 'xyz',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(cashierEmpty.username, 'kasir');
+  assert.equal(cashierEmpty.name, 'Kasir');
+
+  const cashierOneChar = mapCashier('owner_1', {
+    id: 'u2',
+    username: 'a',
+    name: 'A',
+    role: 'cashier',
+    passwordHash: 'abc',
+    salt: 'xyz',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  assert.equal(String(cashierOneChar.username).length, 2);
+
+  const ce = mapCashEntry('owner_1', {
+    id: 'ce1',
+    createdAt: '2026-01-01T00:00:00Z',
+    type: 'out',
+    category: 'unknown_cat' as CashEntry['category'],
+    fundSource: 'unknown_src' as CashEntry['fundSource'],
+    amount: 5000,
+    description: 'Biaya',
+    userId: 'u1',
+    userName: 'Kasir',
+    userRole: 'cashier',
+    syncStatus: 'pending',
+  });
+  assert.equal(ce.category, 'operasional_umum');
+  assert.equal(ce.fundSource, 'kas_laci');
+
+  const tx = mapTransaction('owner_1', {
+    id: 'tx1',
+    invoiceNo: '',
+    createdAt: '2026-01-01T00:00:00Z',
+    userId: 'u1',
+    userName: 'Kasir',
+    userRole: 'cashier',
+    items: [],
+    subtotal: 0,
+    itemDiscountsTotal: 0,
+    orderDiscountType: 'nominal',
+    orderDiscountValue: 0,
+    orderDiscountAmount: 0,
+    taxEnabled: false,
+    taxRate: 0,
+    taxAmount: 0,
+    total: 0,
+    totalCogs: 0,
+    paymentMethod: 'crypto' as Transaction['paymentMethod'],
+    amountPaid: 0,
+    changeAmount: 0,
+    syncStatus: 'pending',
+  });
+  assert.equal(tx.invoiceNo, 'INV');
+  assert.equal(tx.paymentMethod, 'tunai');
+
+  const opname = mapOpname('owner_1', {
+    id: 'op1',
+    createdAt: '2026-01-01T00:00:00Z',
+    userId: 'u1',
+    userName: 'Admin',
+    items: [{ productId: 'p1', barcode: '899', productName: 'Item', systemStock: 5, physicalStock: 4, diffQty: -1, costPrice: 1000, diffValue: -1000, note: undefined } as unknown as StockOpnameRecord['items'][number]],
+    totalDiffValue: -1000,
+    syncStatus: 'pending',
+  });
+  const opItems = opname.items as Array<Record<string, unknown>>;
+  assert.equal('note' in opItems[0], false);
+});
+
+test('planSnapshotWrites separates creates vs rule-safe updates and skips existing immutable docs', () => {
+  const sampleProduct: Product = {
+    id: 'prd_1',
+    barcode: '899',
+    name: 'Beras',
+    category: 'Sembako',
+    unit: 'Sak',
+    costPrice: 60000,
+    sellPrice: 70000,
+    stock: 10,
+    minStock: 2,
+    tiers: [],
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-02T00:00:00Z',
+  };
+  const newProduct: Product = { ...sampleProduct, id: 'prd_2', name: 'Gula' };
+  const sampleCustomer: Customer = {
+    id: 'cst_1',
+    name: 'Bu Ani',
+    phone: '081',
+    address: 'Jl. B',
+    debtBalance: 50000,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-02T00:00:00Z',
+  };
+  const sampleUser: User = {
+    id: 'usr_kasir1',
+    username: 'kasir1',
+    name: 'Siti',
+    role: 'cashier',
+    passwordHash: 'h',
+    salt: 's',
+    isActive: true,
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+  const existingTx: Transaction = {
+    id: 'tx_1',
+    invoiceNo: 'INV-1',
+    createdAt: '2026-01-01T00:00:00Z',
+    userId: 'usr_kasir1',
+    userName: 'Siti',
+    userRole: 'cashier',
+    items: [],
+    subtotal: 10000,
+    itemDiscountsTotal: 0,
+    orderDiscountType: 'nominal',
+    orderDiscountValue: 0,
+    orderDiscountAmount: 0,
+    taxEnabled: false,
+    taxRate: 0,
+    taxAmount: 0,
+    total: 10000,
+    totalCogs: 8000,
+    paymentMethod: 'tunai',
+    amountPaid: 10000,
+    changeAmount: 0,
+    syncStatus: 'synced',
+  };
+  const existingCe: CashEntry = {
+    id: 'ce_1',
+    createdAt: '2026-01-01T00:00:00Z',
+    type: 'in',
+    category: 'penjualan_tunai',
+    fundSource: 'kas_laci',
+    amount: 10000,
+    description: 'Penjualan',
+    userId: 'usr_kasir1',
+    userName: 'Siti',
+    userRole: 'cashier',
+    syncStatus: 'synced',
+  };
+
+  const ops = buildSnapshotOperations('owner_1', {
+    products: [sampleProduct, newProduct],
+    customers: [sampleCustomer],
+    users: [sampleUser],
+    shifts: [],
+    transactions: [existingTx],
+    kasbonPayments: [],
+    restocks: [],
+    opnames: [],
+    cashEntries: [existingCe],
+  });
+
+  const plan = planSnapshotWrites(ops, {
+    products: new Set(['prd_1']),
+    customers: new Set(['cst_1']),
+    cashiers: new Set(['usr_kasir1']),
+    transactions: new Set(['tx_1']),
+    cashEntries: new Set(['ce_1']),
+  });
+
+  assert.equal(plan.creates.length, 1);
+  assert.equal(plan.creates[0].op.id, 'prd_2');
+
+  assert.equal(plan.updates.length, 3);
+  const cashierUpdate = plan.updates.find((u) => u.op.col === 'cashiers');
+  assert.ok(cashierUpdate?.patch);
+  assert.equal('createdAt' in cashierUpdate.patch, false);
+  assert.equal('role' in cashierUpdate.patch, false);
+  assert.equal('ownerId' in cashierUpdate.patch, false);
+  assert.equal('id' in cashierUpdate.patch, false);
+
+  const productUpdate = plan.updates.find((u) => u.op.col === 'products');
+  assert.ok(productUpdate?.patch);
+  assert.equal('createdAt' in productUpdate.patch, false);
+  assert.equal('createdIso' in productUpdate.patch, false);
+
+  // tx_1 without notes and append-only ce_1 are skipped cleanly
+  assert.equal(plan.skipped, 2);
+});

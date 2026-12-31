@@ -580,27 +580,35 @@ export default function App() {
 
   const handleFullUploadCloud = useCallback(async () => {
     if (!cloudTargetStoreId || !cloudEmail) return;
+    if (!isStoreManager) {
+      addToast('Unggah penuh ke cloud hanya dapat dijalankan oleh akun Admin.', 'error');
+      return;
+    }
     setSyncingBanner(true);
     setCloudStatus('connecting');
+    setCloudLastError(null);
     try {
       const localData = await loadAllData();
       const count = await uploadInitialStoreSnapshot(cloudTargetStoreId, cloudEmail, localData);
       await markAllQueueSynced();
       setCloudStatus('live');
+      setCloudLastError(null);
       addToast(`${count} data toko berhasil diunggah & disinkronkan ke cloud.`, 'success');
     } catch (err) {
       setCloudStatus('error');
+      const mapped = mapFirebaseErrorToIndonesian(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : '',
+      );
       const msg = isQuotaExceededError(err)
         ? 'Kuota harian Firestore tercapai.'
-        : err instanceof Error
-          ? err.message
-          : 'Gagal mengunggah data ke cloud.';
+        : mapped.message || 'Gagal mengunggah data ke cloud.';
       setCloudLastError(msg);
       addToast(msg, 'error');
     } finally {
       setSyncingBanner(false);
     }
-  }, [cloudTargetStoreId, cloudEmail, markAllQueueSynced, addToast]);
+  }, [cloudTargetStoreId, cloudEmail, isStoreManager, markAllQueueSynced, addToast]);
 
   const handleAddStoreMember = useCallback(
     async (email: string, label: string, role: UserRole): Promise<boolean> => {
@@ -1740,6 +1748,8 @@ export default function App() {
         const nextSettings = { ...settings, lastSyncAt: new Date().toISOString() };
         setSettings(nextSettings);
         await saveSettings(nextSettings);
+        setCloudStatus('live');
+        setCloudLastError(null);
         addToast(`${res.syncedIds.length} data berhasil disinkronkan ke Firebase Cloud.`, 'success');
       } finally {
         setSyncingBanner(false);

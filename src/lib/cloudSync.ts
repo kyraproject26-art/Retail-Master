@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -15,6 +16,34 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { makeEmailKey } from './securityHelpers';
+import {
+  buildSnapshotOperations,
+  CASHIER_UPDATABLE_FIELDS,
+  CUSTOMER_UPDATABLE_FIELDS,
+  mapCashEntry,
+  mapCashier,
+  mapCustomer,
+  mapKasbonPayment,
+  mapOpname,
+  mapProduct,
+  mapRestock,
+  mapShift,
+  mapStoreProfileFields,
+  mapTransaction,
+  nonNeg,
+  num,
+  planSnapshotWrites,
+  PRODUCT_UPDATABLE_FIELDS,
+  safeId,
+  sanitizeEmail,
+  sanitizeLogoDataUrl,
+  SHIFT_UPDATABLE_FIELDS,
+  stripUndefined,
+  trunc,
+  TX_UPDATABLE_FIELDS,
+  type PlannedSnapshotWrite,
+  type SnapshotColName,
+} from './cloudSyncHelpers';
 import type {
   ActiveCashierSession,
   BackupSlotMeta,
@@ -34,42 +63,6 @@ import type {
 } from '../types';
 import type { AllAppData } from './db';
 
-function sanitizeLogoDataUrl(val: unknown): string {
-  if (typeof val === 'string' && val.startsWith('data:image/') && val.length <= 145000) {
-    return val;
-  }
-  return '';
-}
-
-const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
-
-function safeId(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
-  return cleaned && ID_REGEX.test(cleaned) ? cleaned : 'doc_1';
-}
-
-function trunc(val: unknown, max: number, fallback = ''): string {
-  const s = typeof val === 'string' ? val : fallback;
-  return s.slice(0, max);
-}
-
-function num(val: unknown, fallback = 0): number {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-function nonNeg(val: unknown): number {
-  return Math.max(0, num(val, 0));
-}
-
-function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
-}
-
 export function isQuotaExceededError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return /quota exceeded/i.test(msg);
@@ -80,26 +73,15 @@ export async function ensureStoreProfile(
   email: string,
   settings: StoreSettings,
 ): Promise<{ isNew: boolean; remoteSettings?: Partial<StoreSettings> }> {
-  const path = `stores/${uid}`;
-  const ref = doc(db, 'stores', safeId(uid));
+  const storeId = safeId(uid);
+  const path = `stores/${storeId}`;
+  const ref = doc(db, 'stores', storeId);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
       await setDoc(ref, {
-        ownerId: safeId(uid),
-        ownerEmail: trunc(email, 160, 'admin@local'),
-        storeName: trunc(settings.storeName || 'Retail Master', 120),
-        storeAddress: trunc(settings.storeAddress, 240),
-        storePhone: trunc(settings.storePhone, 40),
-        receiptFooter: trunc(settings.receiptFooter, 300),
-        taxEnabled: Boolean(settings.taxEnabled),
-        taxRate: Math.min(100, Math.max(0, num(settings.taxRate, 11))),
-        defaultPaperSize: settings.defaultPaperSize,
-        openingCashBalance: num(settings.openingCashBalance),
-        openingBankBalance: num(settings.openingBankBalance),
-        autoFocusScanner: Boolean(settings.autoFocusScanner),
-        theme: settings.theme,
-        customLogoDataUrl: sanitizeLogoDataUrl(settings.customLogoDataUrl),
+        ownerId: storeId,
+        ...mapStoreProfileFields(email, settings),
         initialized: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -131,28 +113,22 @@ export async function ensureStoreProfile(
 }
 
 export async function saveStoreSettingsToCloud(uid: string, email: string, settings: StoreSettings): Promise<void> {
-  const path = `stores/${uid}`;
-  const ref = doc(db, 'stores', safeId(uid));
+  const storeId = safeId(uid);
+  const path = `stores/${storeId}`;
+  const ref = doc(db, 'stores', storeId);
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      await ensureStoreProfile(uid, email, settings);
+      await ensureStoreProfile(storeId, email, settings);
       return;
     }
+    const existingData = snap.data();
+    const preservedEmail =
+      typeof existingData.ownerEmail === 'string' && existingData.ownerEmail.trim().length >= 3
+        ? sanitizeEmail(existingData.ownerEmail)
+        : sanitizeEmail(email);
     await updateDoc(ref, {
-      ownerEmail: trunc(email, 160, 'admin@local'),
-      storeName: trunc(settings.storeName || 'Retail Master', 120),
-      storeAddress: trunc(settings.storeAddress, 240),
-      storePhone: trunc(settings.storePhone, 40),
-      receiptFooter: trunc(settings.receiptFooter, 300),
-      taxEnabled: Boolean(settings.taxEnabled),
-      taxRate: Math.min(100, Math.max(0, num(settings.taxRate, 11))),
-      defaultPaperSize: settings.defaultPaperSize,
-      openingCashBalance: num(settings.openingCashBalance),
-      openingBankBalance: num(settings.openingBankBalance),
-      autoFocusScanner: Boolean(settings.autoFocusScanner),
-      theme: settings.theme,
-      customLogoDataUrl: sanitizeLogoDataUrl(settings.customLogoDataUrl),
+      ...mapStoreProfileFields(preservedEmail, settings),
       initialized: true,
       updatedAt: serverTimestamp(),
     });
@@ -161,194 +137,29 @@ export async function saveStoreSettingsToCloud(uid: string, email: string, setti
   }
 }
 
-function mapProduct(uid: string, p: Product): Record<string, unknown> {
-  const tiers = Array.isArray(p.tiers)
-    ? p.tiers.slice(0, 10).map((t) => ({ minQty: Math.max(1, num(t.minQty, 1)), price: nonNeg(t.price) }))
-    : [];
-  return stripUndefined({
-    id: safeId(p.id),
-    ownerId: safeId(uid),
-    barcode: trunc(p.barcode, 64),
-    name: trunc(p.name, 160, 'Produk'),
-    category: trunc(p.category, 80, 'Umum'),
-    unit: trunc(p.unit, 40, 'Pcs'),
-    costPrice: nonNeg(p.costPrice),
-    sellPrice: nonNeg(p.sellPrice),
-    stock: num(p.stock),
-    minStock: num(p.minStock),
-    expiryDate: p.expiryDate ? trunc(p.expiryDate, 20) : undefined,
-    tiers,
-    createdIso: trunc(p.createdAt || new Date().toISOString(), 40),
-    updatedIso: trunc(p.updatedAt || new Date().toISOString(), 40),
-  });
-}
-
-function mapTransaction(uid: string, tx: Transaction): Record<string, unknown> {
-  const items = Array.isArray(tx.items)
-    ? tx.items.slice(0, 100).map((it) => ({
-        productId: trunc(it.productId, 128),
-        barcode: trunc(it.barcode, 64),
-        name: trunc(it.name, 160),
-        unit: trunc(it.unit, 40),
-        qty: num(it.qty),
-        costPrice: nonNeg(it.costPrice),
-        unitPrice: nonNeg(it.unitPrice),
-        isWholesaleApplied: Boolean(it.isWholesaleApplied),
-        itemDiscount: nonNeg(it.itemDiscount),
-        subtotal: num(it.subtotal),
-      }))
-    : [];
-  return stripUndefined({
-    id: safeId(tx.id),
-    ownerId: safeId(uid),
-    invoiceNo: trunc(tx.invoiceNo, 64, 'INV'),
-    txCreatedIso: trunc(tx.createdAt || new Date().toISOString(), 40),
-    userId: trunc(tx.userId, 128),
-    userName: trunc(tx.userName, 120),
-    userRole: tx.userRole === 'admin' ? 'admin' : 'cashier',
-    shiftId: tx.shiftId ? trunc(tx.shiftId, 128) : undefined,
-    customerId: tx.customerId ? trunc(tx.customerId, 128) : undefined,
-    customerName: tx.customerName ? trunc(tx.customerName, 120) : undefined,
-    items,
-    subtotal: num(tx.subtotal),
-    itemDiscountsTotal: num(tx.itemDiscountsTotal),
-    orderDiscountType: tx.orderDiscountType === 'percent' ? 'percent' : 'nominal',
-    orderDiscountValue: num(tx.orderDiscountValue),
-    orderDiscountAmount: num(tx.orderDiscountAmount),
-    taxEnabled: Boolean(tx.taxEnabled),
-    taxRate: num(tx.taxRate),
-    taxAmount: num(tx.taxAmount),
-    total: num(tx.total),
-    totalCogs: num(tx.totalCogs),
-    paymentMethod: tx.paymentMethod,
-    amountPaid: num(tx.amountPaid),
-    changeAmount: num(tx.changeAmount),
-    notes: tx.notes ? trunc(tx.notes, 300) : undefined,
-  });
-}
-
-function mapCustomer(uid: string, c: Customer): Record<string, unknown> {
-  return stripUndefined({
-    id: safeId(c.id),
-    ownerId: safeId(uid),
-    name: trunc(c.name, 120, 'Pelanggan'),
-    phone: trunc(c.phone, 40),
-    address: trunc(c.address, 240),
-    debtBalance: num(c.debtBalance),
-    createdIso: trunc(c.createdAt || new Date().toISOString(), 40),
-    updatedIso: trunc(c.updatedAt || new Date().toISOString(), 40),
-  });
-}
-
-function mapKasbonPayment(uid: string, kp: KasbonPayment): Record<string, unknown> {
-  return stripUndefined({
-    id: safeId(kp.id),
-    ownerId: safeId(uid),
-    customerId: trunc(kp.customerId, 128),
-    customerName: trunc(kp.customerName, 120),
-    amount: nonNeg(kp.amount),
-    paymentMethod: kp.paymentMethod,
-    fundSource: kp.fundSource,
-    notes: kp.notes ? trunc(kp.notes, 300) : undefined,
-    userId: trunc(kp.userId, 128),
-    userName: trunc(kp.userName, 120),
-    createdIso: trunc(kp.createdAt || new Date().toISOString(), 40),
-  });
-}
-
-function mapRestock(uid: string, r: RestockRecord): Record<string, unknown> {
-  return stripUndefined({
-    id: safeId(r.id),
-    ownerId: safeId(uid),
-    invoiceRef: trunc(r.invoiceRef, 80),
-    supplierName: trunc(r.supplierName, 160),
-    productId: trunc(r.productId, 128),
-    productName: trunc(r.productName, 160),
-    qty: num(r.qty),
-    unitCost: num(r.unitCost),
-    totalCost: num(r.totalCost),
-    costMethod: r.costMethod === 'average' ? 'average' : 'latest',
-    fundSource: r.fundSource,
-    notes: r.notes ? trunc(r.notes, 300) : undefined,
-    userId: trunc(r.userId, 128),
-    userName: trunc(r.userName, 120),
-    createdIso: trunc(r.createdAt || new Date().toISOString(), 40),
-  });
-}
-
-function mapOpname(uid: string, o: StockOpnameRecord): Record<string, unknown> {
-  const items = Array.isArray(o.items) ? o.items.slice(0, 200) : [];
-  return stripUndefined({
-    id: safeId(o.id),
-    ownerId: safeId(uid),
-    createdIso: trunc(o.createdAt || new Date().toISOString(), 40),
-    userId: trunc(o.userId, 128),
-    userName: trunc(o.userName, 120),
-    notes: o.notes ? trunc(o.notes, 300) : undefined,
-    items,
-    totalDiffValue: num(o.totalDiffValue),
-  });
-}
-
-function mapCashEntry(uid: string, ce: CashEntry): Record<string, unknown> {
-  return stripUndefined({
-    id: safeId(ce.id),
-    ownerId: safeId(uid),
-    createdIso: trunc(ce.createdAt || new Date().toISOString(), 40),
-    type: ce.type === 'out' ? 'out' : 'in',
-    category: ce.category,
-    fundSource: ce.fundSource,
-    amount: nonNeg(ce.amount),
-    description: trunc(ce.description, 240),
-    referenceId: ce.referenceId ? trunc(ce.referenceId, 128) : undefined,
-    userId: trunc(ce.userId, 128),
-    userName: trunc(ce.userName, 120),
-    userRole: ce.userRole === 'admin' ? 'admin' : 'cashier',
-    shiftId: ce.shiftId ? trunc(ce.shiftId, 128) : undefined,
-  });
-}
-
-function mapShift(uid: string, s: Shift): Record<string, unknown> {
-  return stripUndefined({
-    id: safeId(s.id),
-    ownerId: safeId(uid),
-    userId: trunc(s.userId, 128),
-    userName: trunc(s.userName, 120),
-    userRole: s.userRole === 'admin' ? 'admin' : 'cashier',
-    openedAt: trunc(s.openedAt || new Date().toISOString(), 40),
-    closedAt: s.closedAt ? trunc(s.closedAt, 40) : undefined,
-    openingCash: num(s.openingCash),
-    expectedClosingCash: s.expectedClosingCash !== undefined ? num(s.expectedClosingCash) : undefined,
-    actualClosingCash: s.actualClosingCash !== undefined ? num(s.actualClosingCash) : undefined,
-    cashDifference: s.cashDifference !== undefined ? num(s.cashDifference) : undefined,
-    notes: s.notes ? trunc(s.notes, 300) : undefined,
-    status: s.status === 'closed' ? 'closed' : 'open',
-  });
-}
-
 function resolveEntityTarget(
   uid: string,
   entityType: SyncQueueItem['entityType'],
   payload: unknown,
-): { col: string; data: Record<string, unknown>; updatableFields: string[] } | null {
+): { col: string; data: Record<string, unknown>; updatableFields: readonly string[] } | null {
   switch (entityType) {
     case 'product':
       return {
         col: 'products',
         data: mapProduct(uid, payload as Product),
-        updatableFields: ['barcode', 'name', 'category', 'unit', 'costPrice', 'sellPrice', 'stock', 'minStock', 'expiryDate', 'tiers', 'updatedIso'],
+        updatableFields: PRODUCT_UPDATABLE_FIELDS,
       };
     case 'transaction':
       return {
         col: 'transactions',
         data: mapTransaction(uid, payload as Transaction),
-        updatableFields: ['notes'],
+        updatableFields: TX_UPDATABLE_FIELDS,
       };
     case 'customer':
       return {
         col: 'customers',
         data: mapCustomer(uid, payload as Customer),
-        updatableFields: ['name', 'phone', 'address', 'debtBalance', 'updatedIso'],
+        updatableFields: CUSTOMER_UPDATABLE_FIELDS,
       };
     case 'kasbon_payment':
       return {
@@ -378,13 +189,13 @@ function resolveEntityTarget(
       return {
         col: 'shifts',
         data: mapShift(uid, payload as Shift),
-        updatableFields: ['closedAt', 'expectedClosingCash', 'actualClosingCash', 'cashDifference', 'notes', 'status'],
+        updatableFields: SHIFT_UPDATABLE_FIELDS,
       };
     case 'user':
       return {
         col: 'cashiers',
         data: mapCashier(uid, payload as User),
-        updatableFields: ['username', 'name', 'passwordHash', 'salt', 'isActive', 'updatedIso'],
+        updatableFields: CASHIER_UPDATABLE_FIELDS,
       };
     default:
       return null;
@@ -555,20 +366,7 @@ export async function deleteArchivedYearDocsFromCloud(
   }
 }
 
-function mapCashier(uid: string, u: User): Record<string, unknown> {
-  return {
-    id: safeId(u.id),
-    ownerId: safeId(uid),
-    username: trunc(u.username, 64, 'kasir'),
-    name: trunc(u.name, 120, 'Kasir'),
-    role: u.role === 'admin' ? 'admin' : 'cashier',
-    passwordHash: trunc(u.passwordHash, 256),
-    salt: trunc(u.salt, 128),
-    isActive: Boolean(u.isActive),
-    createdIso: trunc(u.createdAt || new Date().toISOString(), 40),
-    updatedIso: trunc(new Date().toISOString(), 40),
-  };
-}
+// mapCashier is imported from ./cloudSyncHelpers
 
 export async function syncCashierToCloud(uid: string, u: User): Promise<void> {
   const docId = safeId(u.id);
@@ -737,48 +535,148 @@ export async function setActiveCashierSessionInCloud(
   }
 }
 
+async function applyPlannedWriteSingle(storeId: string, item: PlannedSnapshotWrite): Promise<void> {
+  const path = `stores/${storeId}/${item.op.col}/${item.op.id}`;
+  const ref = doc(db, 'stores', storeId, item.op.col, item.op.id);
+  try {
+    if (item.action === 'create') {
+      await setDoc(ref, {
+        ...item.op.body,
+        id: item.op.id,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (item.patch) {
+      await updateDoc(ref, {
+        ...item.patch,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(
+      error,
+      item.action === 'create' ? OperationType.CREATE : OperationType.UPDATE,
+      path,
+    );
+  }
+}
+
 export async function uploadInitialStoreSnapshot(
   uid: string,
   email: string,
   data: AllAppData,
+  options?: { includeArchivesAndBackups?: boolean },
 ): Promise<number> {
+  const storeId = safeId(uid);
   // Always ensure root store document exists before subcollection writes (Master Gate!)
-  await ensureStoreProfile(uid, email, data.settings);
+  await ensureStoreProfile(storeId, email, data.settings);
 
-  const ops: Array<{ col: string; id: string; body: Record<string, unknown> }> = [];
-  for (const p of data.products) ops.push({ col: 'products', id: safeId(p.id), body: mapProduct(uid, p) });
-  for (const c of data.customers) ops.push({ col: 'customers', id: safeId(c.id), body: mapCustomer(uid, c) });
-  for (const u of data.users) ops.push({ col: 'cashiers', id: safeId(u.id), body: mapCashier(uid, u) });
-  for (const s of data.shifts) ops.push({ col: 'shifts', id: safeId(s.id), body: mapShift(uid, s) });
-  for (const tx of data.transactions) ops.push({ col: 'transactions', id: safeId(tx.id), body: mapTransaction(uid, tx) });
-  for (const kp of data.kasbonPayments) ops.push({ col: 'kasbonPayments', id: safeId(kp.id), body: mapKasbonPayment(uid, kp) });
-  for (const r of data.restocks) ops.push({ col: 'restocks', id: safeId(r.id), body: mapRestock(uid, r) });
-  for (const o of data.opnames) ops.push({ col: 'opnames', id: safeId(o.id), body: mapOpname(uid, o) });
-  for (const ce of data.cashEntries) ops.push({ col: 'cashEntries', id: safeId(ce.id), body: mapCashEntry(uid, ce) });
+  const ops = buildSnapshotOperations(storeId, data);
+
+  // Discover existing doc IDs per collection so existing documents use `updateDoc`
+  // (preserving immutable `createdAt` / `ownerId` / `role`) instead of failing `batch.set`.
+  const uniqueCols = Array.from(new Set<SnapshotColName>(ops.map((o) => o.col)));
+  const existingIdsByCol: Partial<Record<SnapshotColName, Set<string>>> = {};
+  const truncatedCols = new Set<SnapshotColName>();
+
+  await Promise.all(
+    uniqueCols.map(async (colName) => {
+      const q = query(
+        collection(db, 'stores', storeId, colName),
+        where('ownerId', '==', storeId),
+        limit(500),
+      );
+      try {
+        const snap = await getDocs(q);
+        const ids = new Set<string>();
+        for (const d of snap.docs) ids.add(d.id);
+        existingIdsByCol[colName] = ids;
+        if (snap.size >= 500) truncatedCols.add(colName);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.LIST, `stores/${storeId}/${colName}`);
+      }
+    }),
+  );
+
+  // For any collection with >= 500 remote docs, verify uncached IDs directly so we never
+  // misclassify an existing document as a create.
+  if (truncatedCols.size > 0) {
+    await Promise.all(
+      ops.map(async (op) => {
+        if (!truncatedCols.has(op.col)) return;
+        const set = existingIdsByCol[op.col];
+        if (!set || set.has(op.id)) return;
+        const ref = doc(db, 'stores', storeId, op.col, op.id);
+        const snap = await getDoc(ref);
+        if (snap.exists()) set.add(op.id);
+      }),
+    );
+  }
+
+  const { creates, updates } = planSnapshotWrites(ops, existingIdsByCol);
+  const allPlanned: PlannedSnapshotWrite[] = [...creates, ...updates];
 
   let written = 0;
-  const CHUNK = 40;
-  for (let i = 0; i < ops.length; i += CHUNK) {
-    const slice = ops.slice(i, i + CHUNK);
+  // Keep batches <= 15 writes to stay comfortably inside Firestore's per-request rule lookup limit
+  const CHUNK = 15;
+  for (let i = 0; i < allPlanned.length; i += CHUNK) {
+    const slice = allPlanned.slice(i, i + CHUNK);
     const batch = writeBatch(db);
-    for (const op of slice) {
-      const ref = doc(db, 'stores', safeId(uid), op.col, op.id);
-      batch.set(ref, {
-        ...op.body,
-        id: op.id,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    for (const item of slice) {
+      const ref = doc(db, 'stores', storeId, item.op.col, item.op.id);
+      if (item.action === 'create') {
+        batch.set(ref, {
+          ...item.op.body,
+          id: item.op.id,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (item.patch) {
+        batch.update(ref, {
+          ...item.patch,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
     try {
       await batch.commit();
       written += slice.length;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `stores/${uid}/initial_sync`);
+    } catch {
+      // Fall back to single-document writes so valid records still sync and any rejected
+      // document reports its exact Firestore path instead of a generic batch label.
+      for (const item of slice) {
+        await applyPlannedWriteSingle(storeId, item);
+        written += 1;
+      }
     }
   }
 
-  await saveStoreSettingsToCloud(uid, email, data.settings);
+  if (options?.includeArchivesAndBackups !== false) {
+    for (const arch of data.yearlyArchives) {
+      await syncYearlyArchiveToCloud(storeId, arch);
+      written += 1;
+    }
+    for (const bk of data.rotatingBackups) {
+      await syncBackupMetaToCloud(storeId, {
+        id: bk.id,
+        slotNumber: bk.slotNumber,
+        label: bk.label,
+        reason: bk.reason,
+        archivedYear: bk.archivedYear,
+        createdAt: bk.createdAt,
+        createdBy: bk.createdBy,
+        sizeBytes: bk.sizeBytes,
+        productCount: bk.productCount,
+        txCount: bk.txCount,
+        customerCount: bk.customerCount,
+        archiveCount: bk.archiveCount,
+        syncStatus: bk.syncStatus,
+      });
+      written += 1;
+    }
+  }
+
+  await saveStoreSettingsToCloud(storeId, email, data.settings);
   return written;
 }
 
