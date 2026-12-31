@@ -1,23 +1,75 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
+  type Auth,
   type User as FirebaseUser,
 } from 'firebase/auth';
 import {
   doc,
   getDocFromServer,
   getFirestore,
+  type Firestore,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import rawAppletConfig from '../../firebase-applet-config.json';
+import { resolveFirebaseConfig, mapFirebaseErrorToIndonesian } from './firebaseHelpers';
 
-export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+const resolvedConfig = resolveFirebaseConfig(
+  import.meta.env as unknown as Record<string, unknown>,
+  rawAppletConfig,
+);
+
+export const activeFirebaseMeta = {
+  projectId: resolvedConfig.projectId,
+  authDomain: resolvedConfig.authDomain,
+  firestoreDatabaseId: resolvedConfig.firestoreDatabaseId ?? '(default)',
+  usingEnvOverride: resolvedConfig.usingEnvOverride,
+  isConfigured: resolvedConfig.isConfigured,
+  hostname: typeof window !== 'undefined' ? window.location.hostname : '',
+};
+
+let appInstance: FirebaseApp;
+let dbInstance: Firestore;
+let authInstance: Auth;
+
+if (resolvedConfig.isConfigured) {
+  appInstance = initializeApp({
+    apiKey: resolvedConfig.apiKey,
+    authDomain: resolvedConfig.authDomain,
+    projectId: resolvedConfig.projectId,
+    storageBucket: resolvedConfig.storageBucket,
+    messagingSenderId: resolvedConfig.messagingSenderId,
+    appId: resolvedConfig.appId,
+    measurementId: resolvedConfig.measurementId,
+  });
+  dbInstance = resolvedConfig.firestoreDatabaseId
+    ? getFirestore(appInstance, resolvedConfig.firestoreDatabaseId)
+    : getFirestore(appInstance);
+  authInstance = getAuth(appInstance);
+} else {
+  // Keep app bootable in offline mode if config env vars are missing on an external deploy
+  appInstance = initializeApp({
+    apiKey: 'missing-api-key',
+    authDomain: 'localhost',
+    projectId: 'unconfigured-project',
+    appId: 'unconfigured-app',
+  });
+  dbInstance = getFirestore(appInstance);
+  authInstance = getAuth(appInstance);
+  console.warn(
+    'Konfigurasi Firebase belum lengkap. Pastikan firebase-applet-config.json ikut ter-push ke GitHub atau atur VITE_FIREBASE_* di Vercel.',
+  );
+}
+
+export const app = appInstance;
+export const db = dbInstance;
+export const auth = authInstance;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export { mapFirebaseErrorToIndonesian };
 
 export enum OperationType {
   CREATE = 'create',
@@ -72,6 +124,11 @@ export function handleFirestoreError(
 }
 
 export async function signInWithGoogleAdmin(): Promise<FirebaseUser> {
+  if (!resolvedConfig.isConfigured) {
+    throw new Error(
+      'Konfigurasi Firebase belum tersedia. Pastikan firebase-applet-config.json ada di repository GitHub atau atur VITE_FIREBASE_* di Environment Variables Vercel.',
+    );
+  }
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
@@ -82,6 +139,7 @@ export async function signOutCloud(): Promise<void> {
 
 let connectionTested = false;
 export async function testConnection(): Promise<boolean> {
+  if (!resolvedConfig.isConfigured) return false;
   if (connectionTested) return true;
   connectionTested = true;
   try {

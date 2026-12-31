@@ -39,10 +39,12 @@ import type {
   RotatingBackupRecord,
   Shift,
   StockOpnameRecord,
+  StoreMember,
   StoreSettings,
   SyncQueueItem,
   Transaction,
   User,
+  UserRole,
   YearlyArchive,
 } from './types';
 import {
@@ -72,23 +74,26 @@ import { calculatePurchaseTotals } from './lib/purchase';
 import { calculateShiftExpectedCash } from './lib/finance';
 import { generateSalt, hashPassword } from './lib/auth';
 import { checkSyncWarning, pushBatchSync } from './lib/sync';
-import { auth, signInWithGoogleAdmin, signOutCloud } from './lib/firebase';
+import { auth, mapFirebaseErrorToIndonesian, signInWithGoogleAdmin, signOutCloud } from './lib/firebase';
 import {
+  addStoreMember,
   deleteArchivedYearDocsFromCloud,
   deleteEntityFromCloud,
   ensureStoreProfile,
   isQuotaExceededError,
+  lookupLinkedStoreIdForEmail,
   pushEntityToCloud,
   pushSyncQueueToCloud,
+  removeStoreMember,
   saveStoreSettingsToCloud,
   setActiveCashierSessionInCloud,
   subscribeStoreRealtime,
   syncBackupMetaToCloud,
-  syncCashierToCloud,
   syncYearlyArchiveToCloud,
   uploadInitialStoreSnapshot,
 } from './lib/cloudSync';
 import { applyGlobalAppLogo, getAppLogoSrc } from './lib/logo';
+import { resolveActiveStoreId } from './lib/securityHelpers';
 import {
   ACTIVE_CASHIER_STORAGE_KEY,
   checkCashierLoginAllowed,
@@ -146,6 +151,10 @@ export default function App() {
   const [cloudStatus, setCloudStatus] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle');
   const [cloudLastError, setCloudLastError] = useState<string | null>(null);
   const [cloudLoading, setCloudLoading] = useState(false);
+  const [activeStoreId, setActiveStoreId] = useState<string | null>(null);
+  const [storeMembers, setStoreMembers] = useState<StoreMember[]>([]);
+  const [isStoreManager, setIsStoreManager] = useState(true);
+  const [linkedStoreLabel, setLinkedStoreLabel] = useState<string | null>(null);
   const [activeCashierSession, setActiveCashierSession] = useState<ActiveCashierSession | null>(() =>
     readLocalActiveCashier(),
   );
@@ -216,10 +225,10 @@ export default function App() {
     };
   }, [hydrate]);
 
-  // Apply custom logo across favicon and apple-touch-icon whenever settings change
+  // Apply custom logo & store name across favicon, apple-touch-icon, and dynamic PWA manifest
   useEffect(() => {
-    applyGlobalAppLogo(settings.customLogoDataUrl);
-  }, [settings.customLogoDataUrl]);
+    applyGlobalAppLogo(settings.customLogoDataUrl, settings.storeName);
+  }, [settings.customLogoDataUrl, settings.storeName]);
 
   // Keep active cashier lock synchronized across browser tabs in real time
   useEffect(() => {
@@ -254,6 +263,7 @@ export default function App() {
   const cloudUid = cloudUser?.uid ?? null;
   const cloudEmail = cloudUser?.email ?? null;
   const cloudVerified = cloudUser?.emailVerified ?? false;
+  const cloudTargetStoreId = activeStoreId || cloudUid;
 
   // Listen to Firebase Auth state changes (Auth Readiness Gate)
   useEffect(() => {
@@ -263,6 +273,10 @@ export default function App() {
       if (!fbUser) {
         setCloudStatus('idle');
         setCloudLastError(null);
+        setActiveStoreId(null);
+        setStoreMembers([]);
+        setIsStoreManager(true);
+        setLinkedStoreLabel(null);
       }
     });
     return unsub;
@@ -280,7 +294,7 @@ export default function App() {
     setSettings(nextSettings);
   }, []);
 
-  // Connect live Firestore sync & drain pending queue whenever verified Google Admin is active
+  // Connect live Firestore sync & drain pending queue whenever verified Google account is active
   useEffect(() => {
     if (!booted || !authReady || !cloudUid || !cloudVerified) return;
     let cancelled = false;
@@ -292,18 +306,34 @@ export default function App() {
       try {
         const localData = await loadAllData();
         const email = cloudEmail || 'admin@local';
-        const { isNew } = await ensureStoreProfile(cloudUid, email, localData.settings);
-        if (cancelled) return;
 
-        if (isNew) {
-          await uploadInitialStoreSnapshot(cloudUid, email, localData);
+        // Check if this Gmail is linked to another device's shared store workspace
+        const linked = await lookupLinkedStoreIdForEmail(email);
+        if (cancelled) return;
+        const targetStoreId = resolveActiveStoreId(cloudUid, linked?.storeId);
+        const isLinkedMember = Boolean(linked && linked.storeId && linked.storeId !== cloudUid);
+        const manager = !isLinkedMember || linked?.role === 'admin';
+
+        setActiveStoreId(targetStoreId);
+        setIsStoreManager(manager);
+        setLinkedStoreLabel(isLinkedMember ? `${linked?.label || 'Toko Bersama'} (${linked?.role === 'admin' ? 'Admin' : 'Kasir'})` : null);
+
+        let isNewStore = false;
+        if (!isLinkedMember) {
+          const ensured = await ensureStoreProfile(targetStoreId, email, localData.settings);
+          if (cancelled) return;
+          isNewStore = ensured.isNew;
+        }
+
+        if (isNewStore) {
+          await uploadInitialStoreSnapshot(targetStoreId, email, localData);
           if (cancelled) return;
           await markAllQueueSynced();
           addToast('Sinkronisasi awal selesai — seluruh data lokal kini Live di cloud.', 'success');
         } else {
           const pending = localData.syncQueue.filter((q) => q.status !== 'synced');
-          if (pending.length > 0) {
-            const drained = await pushSyncQueueToCloud(cloudUid, email, localData.settings, pending, 100);
+          if (pending.length > 0 && !isLinkedMember) {
+            const drained = await pushSyncQueueToCloud(targetStoreId, email, localData.settings, pending, 100);
             if (!cancelled && drained.syncedIds.length > 0) {
               const setIds = new Set(drained.syncedIds);
               const nextQ = localData.syncQueue.map((q) => (setIds.has(q.id) ? { ...q, status: 'synced' as const } : q));
@@ -320,55 +350,54 @@ export default function App() {
         if (cancelled) return;
         setCloudStatus('live');
 
-        unsubLive = subscribeStoreRealtime(cloudUid, {
+        unsubLive = subscribeStoreRealtime(targetStoreId, {
           onProducts: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setProducts(items);
             void putManyInStore('products', items);
           },
           onTransactions: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setTransactions(items);
             void putManyInStore('transactions', items);
           },
           onCustomers: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setCustomers(items);
             void putManyInStore('customers', items);
           },
           onKasbonPayments: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setKasbonPayments(items);
             void putManyInStore('kasbonPayments', items);
           },
           onRestocks: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setRestocks(items);
             void putManyInStore('restocks', items);
           },
           onOpnames: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setOpnames(items);
             void putManyInStore('opnames', items);
           },
           onCashEntries: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setCashEntries(items);
             void putManyInStore('cashEntries', items);
           },
           onShifts: (items) => {
-            if (items.length === 0) return;
+            if (isNewStore && items.length === 0) return;
             setShifts(items);
             void putManyInStore('shifts', items);
           },
           onCashiers: (items) => {
             if (items.length === 0) return;
             setUsers((prev) => {
-              const map = new Map(prev.map((u) => [u.id, u]));
-              for (const u of items) {
-                map.set(u.id, u);
-              }
-              return Array.from(map.values());
+              const hasRemoteAdmin = items.some((u) => u.role === 'admin');
+              if (hasRemoteAdmin) return items;
+              const localAdmins = prev.filter((u) => u.role === 'admin');
+              return [...localAdmins, ...items];
             });
             void putManyInStore('users', items);
           },
@@ -390,9 +419,14 @@ export default function App() {
               return merged.sort((a, b) => a.slotNumber - b.slotNumber);
             });
           },
+          onStoreMembers: manager ? (items) => setStoreMembers(items) : undefined,
           onSettings: (partial) => {
             setSettings((prev) => {
-              const merged = { ...prev, ...partial } as StoreSettings;
+              const merged: StoreSettings = {
+                ...prev,
+                ...partial,
+                customLogoDataUrl: 'customLogoDataUrl' in partial ? partial.customLogoDataUrl : prev.customLogoDataUrl,
+              };
               applyThemeClass(merged.theme);
               void saveSettings(merged);
               return merged;
@@ -401,13 +435,12 @@ export default function App() {
         });
       } catch (err) {
         if (cancelled) return;
-        const msg = isQuotaExceededError(err)
-          ? 'Kuota harian Firestore tercapai. Akan direset pukul 00:00 Pacific.'
-          : err instanceof Error
-            ? err.message
-            : 'Gagal menghubungkan ke Firebase Cloud.';
+        const mapped = mapFirebaseErrorToIndonesian(
+          err,
+          typeof window !== 'undefined' ? window.location.hostname : '',
+        );
         setCloudStatus('error');
-        setCloudLastError(msg);
+        setCloudLastError(mapped.message);
       }
     })();
 
@@ -417,12 +450,59 @@ export default function App() {
     };
   }, [booted, authReady, cloudUid, cloudVerified, cloudEmail, applyThemeClass, addToast, markAllQueueSynced]);
 
+  // Auto-drain pending sync queue whenever device comes back online or regains focus
+  useEffect(() => {
+    if (!cloudTargetStoreId || !cloudVerified || cloudStatus !== 'live' || settings.syncMode !== 'firebase') {
+      return;
+    }
+    let running = false;
+    const drainNow = async () => {
+      if (running || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+      const latest = await loadAllData();
+      const pending = latest.syncQueue.filter((q) => q.status !== 'synced');
+      if (pending.length === 0) return;
+      running = true;
+      try {
+        const res = await pushSyncQueueToCloud(
+          cloudTargetStoreId,
+          cloudEmail || 'admin@local',
+          latest.settings,
+          pending,
+          50,
+        );
+        if (res.syncedIds.length > 0) {
+          const syncedSet = new Set(res.syncedIds);
+          const nextQ = latest.syncQueue.map((q) => (syncedSet.has(q.id) ? { ...q, status: 'synced' as const } : q));
+          await putManyInStore('syncQueue', nextQ.filter((q) => syncedSet.has(q.id)));
+          setSyncQueue(nextQ);
+          const nextSettings: StoreSettings = { ...latest.settings, lastSyncAt: new Date().toISOString() };
+          await saveSettings(nextSettings);
+          setSettings(nextSettings);
+        }
+      } finally {
+        running = false;
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void drainNow();
+    };
+    window.addEventListener('online', drainNow);
+    window.addEventListener('focus', drainNow);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', drainNow);
+      window.removeEventListener('focus', drainNow);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cloudTargetStoreId, cloudVerified, cloudStatus, cloudEmail, settings.syncMode]);
+
   const enqueueSync = useCallback(
     async (entityType: SyncQueueItem['entityType'], entityId: string, payload: unknown) => {
       let synced = false;
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase' && (typeof navigator === 'undefined' || navigator.onLine)) {
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && (typeof navigator === 'undefined' || navigator.onLine)) {
         try {
-          synced = await pushEntityToCloud(cloudUid, entityType, entityId, payload);
+          synced = await pushEntityToCloud(cloudTargetStoreId, entityType, entityId, payload);
         } catch {
           synced = false;
         }
@@ -444,7 +524,7 @@ export default function App() {
         void saveSettings(nextSettings);
       }
     },
-    [cloudUid, cloudVerified, settings],
+    [cloudTargetStoreId, cloudVerified, settings],
   );
 
   const handleGoogleCloudConnect = useCallback(async (autoLoginAdmin = false) => {
@@ -477,10 +557,14 @@ export default function App() {
         addToast(`Terhubung ke Firebase Cloud (${fbUser.email}).`, 'success');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Login Google dibatalkan atau gagal.';
-      if (!/popup-closed-by-user/i.test(msg)) {
-        setCloudLastError(msg);
-        addToast('Gagal masuk Google Cloud. Coba izinkan popup browser.', 'error');
+      const mapped = mapFirebaseErrorToIndonesian(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : '',
+      );
+      if (!mapped.isSilentCancel) {
+        setCloudStatus('error');
+        setCloudLastError(mapped.message);
+        addToast(mapped.message, 'error');
       }
     } finally {
       setCloudLoading(false);
@@ -495,12 +579,12 @@ export default function App() {
   }, [addToast]);
 
   const handleFullUploadCloud = useCallback(async () => {
-    if (!cloudUid || !cloudEmail) return;
+    if (!cloudTargetStoreId || !cloudEmail) return;
     setSyncingBanner(true);
     setCloudStatus('connecting');
     try {
       const localData = await loadAllData();
-      const count = await uploadInitialStoreSnapshot(cloudUid, cloudEmail, localData);
+      const count = await uploadInitialStoreSnapshot(cloudTargetStoreId, cloudEmail, localData);
       await markAllQueueSynced();
       setCloudStatus('live');
       addToast(`${count} data toko berhasil diunggah & disinkronkan ke cloud.`, 'success');
@@ -516,7 +600,42 @@ export default function App() {
     } finally {
       setSyncingBanner(false);
     }
-  }, [cloudUid, cloudEmail, markAllQueueSynced, addToast]);
+  }, [cloudTargetStoreId, cloudEmail, markAllQueueSynced, addToast]);
+
+  const handleAddStoreMember = useCallback(
+    async (email: string, label: string, role: UserRole): Promise<boolean> => {
+      if (!cloudTargetStoreId || !cloudVerified) {
+        addToast('Hubungkan akun Google Admin terlebih dahulu.', 'error');
+        return false;
+      }
+      try {
+        const added = await addStoreMember(cloudTargetStoreId, email, label, role);
+        setStoreMembers((prev) =>
+          [...prev.filter((m) => m.id !== added.id), added].sort((a, b) => a.email.localeCompare(b.email)),
+        );
+        addToast(`Akses perangkat untuk ${added.email} berhasil ditambahkan.`, 'success');
+        return true;
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : 'Gagal menambah akses perangkat.', 'error');
+        return false;
+      }
+    },
+    [cloudTargetStoreId, cloudVerified, addToast],
+  );
+
+  const handleRemoveStoreMember = useCallback(
+    async (memberId: string): Promise<void> => {
+      if (!cloudTargetStoreId || !cloudVerified) return;
+      try {
+        await removeStoreMember(cloudTargetStoreId, memberId);
+        setStoreMembers((prev) => prev.filter((m) => m.id !== memberId));
+        addToast('Akses Gmail perangkat berhasil dihapus.', 'info');
+      } catch (err) {
+        addToast(err instanceof Error ? err.message : 'Gagal menghapus akses perangkat.', 'error');
+      }
+    },
+    [cloudTargetStoreId, cloudVerified, addToast],
+  );
 
   const handleClearPendingQueue = useCallback(async () => {
     await markAllQueueSynced();
@@ -553,9 +672,9 @@ export default function App() {
         jsonPayload,
       };
 
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
         try {
-          await syncBackupMetaToCloud(cloudUid, stripBackupPayload(record));
+          await syncBackupMetaToCloud(cloudTargetStoreId, stripBackupPayload(record));
           synced = true;
         } catch {
           synced = false;
@@ -588,8 +707,9 @@ export default function App() {
       transactions.length,
       customers.length,
       yearlyArchives.length,
-      cloudUid,
+      cloudTargetStoreId,
       cloudVerified,
+      isStoreManager,
       settings.syncMode,
       appendAudit,
       addToast,
@@ -622,11 +742,11 @@ export default function App() {
       const summary: YearlyArchive = { ...preview.summary, syncStatus: 'pending' };
       const pruned = pruneArchivedYearFromDataset(dataset, preview);
 
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
         try {
-          await syncYearlyArchiveToCloud(cloudUid, summary);
-          await saveStoreSettingsToCloud(cloudUid, cloudEmail || 'admin@local', pruned.settings);
-          await deleteArchivedYearDocsFromCloud(cloudUid, [
+          await syncYearlyArchiveToCloud(cloudTargetStoreId, summary);
+          await saveStoreSettingsToCloud(cloudTargetStoreId, cloudEmail || 'admin@local', pruned.settings);
+          await deleteArchivedYearDocsFromCloud(cloudTargetStoreId, [
             { col: 'transactions', ids: preview.txIds },
             { col: 'restocks', ids: preview.restockIds },
             { col: 'cashEntries', ids: preview.cashEntryIds },
@@ -688,8 +808,9 @@ export default function App() {
       shifts,
       auditLogs,
       settings,
-      cloudUid,
+      cloudTargetStoreId,
       cloudVerified,
+      isStoreManager,
       cloudEmail,
       appendAudit,
       addToast,
@@ -700,12 +821,12 @@ export default function App() {
     async (archiveId: string) => {
       await deleteFromStore('yearlyArchives', archiveId);
       setYearlyArchives((prev) => prev.filter((a) => a.id !== archiveId));
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void deleteEntityFromCloud(cloudUid, 'archives', archiveId).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
+        void deleteEntityFromCloud(cloudTargetStoreId, 'archives', archiveId).catch(() => undefined);
       }
       addToast('Arsip tahunan berhasil dihapus.', 'info');
     },
-    [cloudUid, cloudVerified, settings.syncMode, addToast],
+    [cloudTargetStoreId, cloudVerified, isStoreManager, settings.syncMode, addToast],
   );
 
   const handleRestoreRotatingBackup = useCallback(
@@ -725,12 +846,12 @@ export default function App() {
     async (slotId: string) => {
       await deleteFromStore('rotatingBackups', slotId);
       setRotatingBackups((prev) => prev.filter((b) => b.id !== slotId));
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void deleteEntityFromCloud(cloudUid, 'backups', slotId).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
+        void deleteEntityFromCloud(cloudTargetStoreId, 'backups', slotId).catch(() => undefined);
       }
       addToast('Slot backup berhasil dikosongkan.', 'info');
     },
-    [cloudUid, cloudVerified, settings.syncMode, addToast],
+    [cloudTargetStoreId, cloudVerified, isStoreManager, settings.syncMode, addToast],
   );
 
   // If the currently logged-in cashier gets forced out or deactivated remotely, end their local session
@@ -765,8 +886,8 @@ export default function App() {
       };
       setActiveCashierSession(nextSession);
       writeLocalActiveCashier(nextSession);
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void setActiveCashierSessionInCloud(cloudUid, nextSession).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+        void setActiveCashierSessionInCloud(cloudTargetStoreId, nextSession).catch(() => undefined);
       }
     }
     setCurrentUser(user);
@@ -786,8 +907,8 @@ export default function App() {
     if (actor?.role === 'cashier' && activeCashierSession?.userId === actor.id) {
       setActiveCashierSession(null);
       writeLocalActiveCashier(null);
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void setActiveCashierSessionInCloud(cloudUid, null).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+        void setActiveCashierSessionInCloud(cloudTargetStoreId, null).catch(() => undefined);
       }
     }
     setCurrentUser(null);
@@ -1157,8 +1278,8 @@ export default function App() {
     const found = products.find((p) => p.id === id);
     await deleteFromStore('products', id);
     setProducts((prev) => prev.filter((p) => p.id !== id));
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void deleteEntityFromCloud(cloudUid, 'products', id).catch(() => undefined);
+    if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
+      void deleteEntityFromCloud(cloudTargetStoreId, 'products', id).catch(() => undefined);
     }
     if (found) {
       await appendAudit('HAPUS_PRODUK', 'Inventori', `Menghapus produk ${found.name}`);
@@ -1326,8 +1447,8 @@ export default function App() {
   const handleDeleteCustomer = async (id: string) => {
     await deleteFromStore('customers', id);
     setCustomers((prev) => prev.filter((c) => c.id !== id));
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void deleteEntityFromCloud(cloudUid, 'customers', id).catch(() => undefined);
+    if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase' && isStoreManager) {
+      void deleteEntityFromCloud(cloudTargetStoreId, 'customers', id).catch(() => undefined);
     }
     addToast('Pelanggan dihapus.', 'info');
   };
@@ -1478,9 +1599,7 @@ export default function App() {
     };
     await putInStore('users', newUser);
     setUsers((prev) => [...prev, newUser]);
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void syncCashierToCloud(cloudUid, newUser).catch(() => undefined);
-    }
+    await enqueueSync('user', newUser.id, newUser);
     await appendAudit('TAMBAH_USER', 'Manajemen User', `Membuat akun kasir baru: ${newUser.name} (${newUser.username})`);
     addToast(`Akun kasir "${newUser.name}" berhasil dibuat.`, 'success');
   };
@@ -1512,13 +1631,11 @@ export default function App() {
       };
       setActiveCashierSession(nextSession);
       writeLocalActiveCashier(nextSession);
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void setActiveCashierSessionInCloud(cloudUid, nextSession).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+        void setActiveCashierSessionInCloud(cloudTargetStoreId, nextSession).catch(() => undefined);
       }
     }
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void syncCashierToCloud(cloudUid, updated).catch(() => undefined);
-    }
+    await enqueueSync('user', updated.id, updated);
     await appendAudit('EDIT_USER', 'Manajemen User', `Memperbarui akun kasir: ${updated.name} (@${updated.username})`);
     addToast(`Akun kasir "${updated.name}" berhasil diperbarui.`, 'success');
   };
@@ -1531,12 +1648,12 @@ export default function App() {
     if (activeCashierSession?.userId === userId) {
       setActiveCashierSession(null);
       writeLocalActiveCashier(null);
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void setActiveCashierSessionInCloud(cloudUid, null).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+        void setActiveCashierSessionInCloud(cloudTargetStoreId, null).catch(() => undefined);
       }
     }
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void deleteEntityFromCloud(cloudUid, 'cashiers', userId).catch(() => undefined);
+    if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+      void deleteEntityFromCloud(cloudTargetStoreId, 'cashiers', userId).catch(() => undefined);
     }
     await appendAudit('HAPUS_USER', 'Manajemen User', `Menghapus akun kasir: ${target.name} (@${target.username})`);
     addToast(`Akun kasir "${target.name}" berhasil dihapus.`, 'info');
@@ -1547,8 +1664,8 @@ export default function App() {
     const prevName = activeCashierSession.name;
     setActiveCashierSession(null);
     writeLocalActiveCashier(null);
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void setActiveCashierSessionInCloud(cloudUid, null).catch(() => undefined);
+    if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+      void setActiveCashierSessionInCloud(cloudTargetStoreId, null).catch(() => undefined);
     }
     await appendAudit('PAKSA_LOGOUT_KASIR', 'Autentikasi', `Admin memaksa logout kasir aktif: ${prevName}`);
     addToast(`Sesi kasir "${prevName}" telah diakhiri.`, 'info');
@@ -1563,13 +1680,11 @@ export default function App() {
     if (!updated.isActive && activeCashierSession?.userId === userId) {
       setActiveCashierSession(null);
       writeLocalActiveCashier(null);
-      if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-        void setActiveCashierSessionInCloud(cloudUid, null).catch(() => undefined);
+      if (cloudTargetStoreId && cloudVerified && settings.syncMode === 'firebase') {
+        void setActiveCashierSessionInCloud(cloudTargetStoreId, null).catch(() => undefined);
       }
     }
-    if (cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void syncCashierToCloud(cloudUid, updated).catch(() => undefined);
-    }
+    await enqueueSync('user', updated.id, updated);
     await appendAudit('STATUS_USER', 'Manajemen User', `${updated.name} -> ${updated.isActive ? 'Aktif' : 'Nonaktif'}`);
     addToast(`Akun ${updated.name} ${updated.isActive ? 'diaktifkan' : 'dinonaktifkan'}.`, 'info');
   };
@@ -1583,9 +1698,8 @@ export default function App() {
     await putInStore('users', updated);
     setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
     if (currentUser?.id === userId) setCurrentUser(updated);
-    if (target.role === 'cashier' && cloudUid && cloudVerified && settings.syncMode === 'firebase') {
-      void syncCashierToCloud(cloudUid, updated).catch(() => undefined);
-    }
+    // Sync password updates for BOTH Admin and Kasir across all devices
+    await enqueueSync('user', updated.id, updated);
     await appendAudit('RESET_PASSWORD', 'Manajemen User', `Password diperbarui untuk ${updated.name}`);
     addToast(`Password ${updated.name} berhasil diperbarui.`, 'success');
   };
@@ -1595,15 +1709,15 @@ export default function App() {
     setSettings(next);
     applyThemeClass(next.theme);
     await saveSettings(next);
-    if (cloudUid && cloudVerified && next.syncMode === 'firebase') {
-      void saveStoreSettingsToCloud(cloudUid, cloudEmail || 'admin@local', next).catch(() => undefined);
+    if (cloudTargetStoreId && cloudVerified && next.syncMode === 'firebase' && isStoreManager) {
+      void saveStoreSettingsToCloud(cloudTargetStoreId, cloudEmail || 'admin@local', next).catch(() => undefined);
     }
     addToast('Pengaturan toko berhasil disimpan.', 'success');
   };
 
   const handleRunBatchSync = async () => {
     if (settings.syncMode === 'firebase') {
-      if (!cloudUid || !cloudVerified) {
+      if (!cloudTargetStoreId || !cloudVerified) {
         await handleGoogleCloudConnect(false);
         return;
       }
@@ -1614,7 +1728,7 @@ export default function App() {
       }
       setSyncingBanner(true);
       try {
-        const res = await pushSyncQueueToCloud(cloudUid, cloudEmail || 'admin@local', settings, pending, 100);
+        const res = await pushSyncQueueToCloud(cloudTargetStoreId, cloudEmail || 'admin@local', settings, pending, 100);
         if (!res.ok) {
           addToast(res.error || 'Sinkronisasi cloud gagal.', 'error');
           return;
@@ -2076,10 +2190,15 @@ export default function App() {
               cloudUserEmail={cloudEmail}
               cloudStatus={cloudStatus}
               cloudLastError={cloudLastError}
+              storeMembers={storeMembers}
+              isStoreManager={isStoreManager}
+              linkedStoreLabel={linkedStoreLabel}
               onConnectCloud={() => handleGoogleCloudConnect(false)}
               onDisconnectCloud={handleDisconnectCloud}
               onFullUploadCloud={handleFullUploadCloud}
               onClearPendingQueue={handleClearPendingQueue}
+              onAddStoreMember={handleAddStoreMember}
+              onRemoveStoreMember={handleRemoveStoreMember}
               onSaveSettings={handleSaveSettings}
               onRunBatchSync={handleRunBatchSync}
               onRestoreComplete={hydrate}

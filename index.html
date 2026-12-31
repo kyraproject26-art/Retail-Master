@@ -2,7 +2,7 @@
 <html lang="id">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>Retail Master — Kasir POS &amp; Akuntansi Retail</title>
     <meta name="description" content="Aplikasi kasir Point of Sale (POS) dan akuntansi retail profesional offline-first dengan manajemen stok, kalkulator margin, buku kas terpadu, dan sinkronisasi cloud." />
     <meta property="og:title" content="Retail Master — Kasir POS &amp; Akuntansi Retail" />
@@ -25,6 +25,13 @@
           var saved = localStorage.getItem('rm_theme');
           if (saved === 'dark') {
             document.documentElement.classList.add('dark');
+          }
+          var logo = localStorage.getItem('rm_cached_logo');
+          if (logo && logo.indexOf('data:image/') === 0) {
+            var fav = document.querySelector('link[rel="icon"]');
+            if (fav) fav.setAttribute('href', logo);
+            var apple = document.querySelector('link[rel="apple-touch-icon"]');
+            if (apple) apple.setAttribute('href', logo);
           }
         } catch (e) {}
       })();

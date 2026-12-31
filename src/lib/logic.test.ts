@@ -45,6 +45,22 @@ import {
   pruneArchivedYearFromDataset,
   selectBackupSlotToOverwrite,
 } from './archive';
+import {
+  buildReceiptJpgFilename,
+  buildWhatsAppCaption,
+  formatFileSizeKb,
+  getReceiptPaperSpec,
+  wrapTextByChars,
+} from './receiptImage';
+import {
+  mapFirebaseErrorToIndonesian,
+  resolveFirebaseConfig,
+} from './firebaseHelpers';
+import {
+  makeEmailKey,
+  resolveActiveStoreId,
+  verifyLogoPassword,
+} from './securityHelpers';
 import type { ActiveCashierSession, CashEntry, Product, RestockRecord, Shift, StockOpnameRecord, StoreSettings, SyncQueueItem, Transaction, User } from '../types';
 
 test('Two-way margin calculator matches user spec (Rp 10.000 -> Rp 12.500 = Rp 2.500 / 25%)', () => {
@@ -479,4 +495,95 @@ test('Rotating backup selector enforces max 3 slots and always overwrites the ol
     2,
   );
 });
+
+test('Receipt JPG helpers sanitize filenames, format captions, and calculate paper specs', () => {
+  assert.equal(buildReceiptJpgFilename('RM261231-1042'), 'struk-RM261231-1042.jpg');
+  assert.equal(buildReceiptJpgFilename('INV / 01 : ABC'), 'struk-INV-01-ABC.jpg');
+  assert.equal(formatFileSizeKb(512), '512 B');
+  assert.equal(formatFileSizeKb(42500), '41.5 KB');
+  assert.equal(getReceiptPaperSpec('58mm').isA4, false);
+  assert.equal(getReceiptPaperSpec('80mm').width, 480);
+  assert.equal(getReceiptPaperSpec('a4').isA4, true);
+  assert.deepEqual(wrapTextByChars('Minyak Goreng Kemasan Premium 2 Liter', 16), [
+    'Minyak Goreng',
+    'Kemasan Premium',
+    '2 Liter',
+  ]);
+
+  const tx: Transaction = {
+    id: 't1', invoiceNo: 'RM261231-0009', createdAt: '2026-12-31T01:00:00Z',
+    userId: 'u1', userName: 'ADMINISTRATOR', userRole: 'admin', items: [],
+    subtotal: 50000, itemDiscountsTotal: 0, orderDiscountType: 'nominal',
+    orderDiscountValue: 0, orderDiscountAmount: 0, taxEnabled: false, taxRate: 11, taxAmount: 0,
+    total: 50000, totalCogs: 35000, paymentMethod: 'tunai', amountPaid: 50000, changeAmount: 0, syncStatus: 'synced',
+  };
+  const settings: StoreSettings = {
+    storeName: 'Retail Master Mart', storeAddress: '', storePhone: '', receiptFooter: '',
+    taxEnabled: false, taxRate: 11, defaultPaperSize: '58mm', openingCashBalance: 0,
+    openingBankBalance: 0, syncEndpointUrl: '', syncApiToken: '', syncMode: 'firebase',
+    autoFocusScanner: true, theme: 'light',
+  };
+  const caption = buildWhatsAppCaption(tx, settings);
+  assert.match(caption, /RM261231-0009/);
+  assert.match(caption, /JPG/);
+});
+
+test('Firebase Vercel resolver honors env overrides, handles (default) DB, and maps unauthorized-domain clearly', () => {
+  const fallback = {
+    projectId: 'proj-fallback',
+    appId: 'app-fallback',
+    apiKey: 'key-fallback',
+    authDomain: 'proj-fallback.firebaseapp.com',
+    firestoreDatabaseId: 'custom-db-id',
+  };
+  const fromJson = resolveFirebaseConfig({}, fallback);
+  assert.equal(fromJson.projectId, 'proj-fallback');
+  assert.equal(fromJson.firestoreDatabaseId, 'custom-db-id');
+  assert.equal(fromJson.usingEnvOverride, false);
+  assert.equal(fromJson.isConfigured, true);
+
+  const fromEnv = resolveFirebaseConfig(
+    {
+      VITE_FIREBASE_PROJECT_ID: 'my-vercel-proj',
+      VITE_FIREBASE_API_KEY: '  "my-key"  ',
+      VITE_FIREBASE_AUTH_DOMAIN: 'my-vercel-proj.firebaseapp.com',
+      VITE_FIREBASE_APP_ID: '1:123:web:abc',
+      VITE_FIREBASE_DATABASE_ID: '(default)',
+    },
+    fallback,
+  );
+  assert.equal(fromEnv.projectId, 'my-vercel-proj');
+  assert.equal(fromEnv.apiKey, 'my-key');
+  assert.equal(fromEnv.firestoreDatabaseId, undefined);
+  assert.equal(fromEnv.usingEnvOverride, true);
+  assert.equal(fromEnv.isConfigured, true);
+
+  const unauth = mapFirebaseErrorToIndonesian(
+    { code: 'auth/unauthorized-domain', message: 'Firebase: Error (auth/unauthorized-domain).' },
+    'retail-master.vercel.app',
+  );
+  assert.equal(unauth.isSilentCancel, false);
+  assert.equal(unauth.code, 'auth/unauthorized-domain');
+  assert.match(unauth.message, /retail-master\.vercel\.app/);
+  assert.match(unauth.message, /Authorized domains/);
+
+  const cancel = mapFirebaseErrorToIndonesian({ code: 'auth/popup-closed-by-user' });
+  assert.equal(cancel.isSilentCancel, true);
+});
+
+test('Security helpers verify logo password hash, normalize emailKey, and resolve shared storeId', async () => {
+  assert.equal(await verifyLogoPassword('Ade Nuriana'), true);
+  assert.equal(await verifyLogoPassword('ade nuriana'), false);
+  assert.equal(await verifyLogoPassword('Ade  Nuriana'), false);
+  assert.equal(await verifyLogoPassword(''), false);
+
+  assert.equal(makeEmailKey('Kasir.Toko1@Gmail.com'), 'kasir_toko1_gmail_com');
+  assert.equal(makeEmailKey('  admin+hp@domain.co.id '), 'admin_hp_domain_co_id');
+
+  assert.equal(resolveActiveStoreId('uid_own', null), 'uid_own');
+  assert.equal(resolveActiveStoreId('uid_own', ''), 'uid_own');
+  assert.equal(resolveActiveStoreId('uid_own', 'bad id!'), 'uid_own');
+  assert.equal(resolveActiveStoreId('uid_own', 'store_owner_123'), 'store_owner_123');
+});
+
 

@@ -18,6 +18,7 @@
         "openingBankBalance": { "type": "number" },
         "autoFocusScanner": { "type": "boolean" },
         "theme": { "type": "string", "enum": ["light", "dark"] },
+        "customLogoDataUrl": { "type": "string", "maxLength": 150000 },
         "initialized": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -306,6 +307,37 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "ownerId", "slotNumber", "label", "reason", "createdIso", "createdBy", "sizeBytes", "productCount", "txCount", "customerCount", "archiveCount", "createdAt", "updatedAt"]
+    },
+    "StoreMember": {
+      "title": "StoreMember",
+      "description": "Daftar akun Gmail terverifikasi yang diizinkan mengakses workspace toko lintas perangkat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "label": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "cashier"] },
+        "addedIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "email", "label", "role", "addedIso", "createdAt", "updatedAt"]
+    },
+    "MemberDirectory": {
+      "title": "MemberDirectory",
+      "description": "Indeks pencarian storeId berdasarkan emailKey terverifikasi untuk sinkronisasi otomatis antar HP & PC.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "label": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "cashier"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "storeId", "email", "label", "role", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -360,6 +392,14 @@
     "/stores/{storeId}/backups/{backupId}": {
       "schema": { "$ref": "#/entities/BackupSlot" },
       "description": "Metadata backup berputar maksimal 3 slot (slot_1, slot_2, slot_3)."
+    },
+    "/stores/{storeId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/StoreMember" },
+      "description": "Anggota Gmail terverifikasi yang dapat mengakses toko dari perangkat berbeda."
+    },
+    "/memberDirectory/{emailKeyId}": {
+      "schema": { "$ref": "#/entities/MemberDirectory" },
+      "description": "Indeks storeId untuk perangkat kasir/admin lain yang masuk dengan Gmail undangan."
     }
   }
 }

@@ -276,13 +276,21 @@ export interface AuditLog {
 
 export interface SyncQueueItem {
   id: string;
-  entityType: 'transaction' | 'cash_entry' | 'restock' | 'opname' | 'kasbon_payment' | 'shift' | 'product' | 'customer';
+  entityType: 'transaction' | 'cash_entry' | 'restock' | 'opname' | 'kasbon_payment' | 'shift' | 'product' | 'customer' | 'user';
   entityId: string;
   payload: unknown;
   createdAt: string;
   attempts: number;
   status: SyncStatus;
   lastError?: string;
+}
+
+export interface StoreMember {
+  id: string; // emailKey
+  email: string;
+  label: string;
+  role: UserRole;
+  addedAt: string;
 }
 
 export interface StoreSettings {

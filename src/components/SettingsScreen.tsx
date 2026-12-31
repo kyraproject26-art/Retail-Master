@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Save,
   CloudUpload,
@@ -21,13 +21,22 @@ import {
   RefreshCw,
   Image as ImageIcon,
   RotateCcw,
+  Lock,
+  Eye,
+  EyeOff,
+  UserPlus,
+  Trash2,
+  Smartphone,
+  X,
 } from 'lucide-react';
-import type { PrintPaperSize, StoreSettings, SyncQueueItem } from '../types';
+import type { PrintPaperSize, StoreMember, StoreSettings, SyncQueueItem, UserRole } from '../types';
 import type { HardwareDevicesState } from '../hooks/useHardwareDevices';
 import { GOOGLE_APPS_SCRIPT_CODE } from '../lib/gas-template';
 import { downloadTextFile, formatDateTime } from '../lib/format';
 import { exportFullBackupJson, restoreFullBackupJson } from '../lib/db';
 import { getAppLogoSrc, processLogoFile } from '../lib/logo';
+import { activeFirebaseMeta } from '../lib/firebase';
+import { verifyLogoPassword } from '../lib/securityHelpers';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface Props {
@@ -38,10 +47,15 @@ interface Props {
   cloudUserEmail: string | null;
   cloudStatus: 'idle' | 'connecting' | 'live' | 'error';
   cloudLastError?: string | null;
+  storeMembers: StoreMember[];
+  isStoreManager: boolean;
+  linkedStoreLabel?: string | null;
   onConnectCloud: () => Promise<void>;
   onDisconnectCloud: () => Promise<void>;
   onFullUploadCloud: () => Promise<void>;
   onClearPendingQueue: () => Promise<void>;
+  onAddStoreMember: (email: string, label: string, role: UserRole) => Promise<boolean>;
+  onRemoveStoreMember: (memberId: string) => Promise<void>;
   onSaveSettings: (next: StoreSettings) => void;
   onRunBatchSync: () => Promise<void>;
   onRestoreComplete: () => Promise<void>;
@@ -57,10 +71,15 @@ export const SettingsScreen: React.FC<Props> = ({
   cloudUserEmail,
   cloudStatus,
   cloudLastError,
+  storeMembers,
+  isStoreManager,
+  linkedStoreLabel,
   onConnectCloud,
   onDisconnectCloud,
   onFullUploadCloud,
   onClearPendingQueue,
+  onAddStoreMember,
+  onRemoveStoreMember,
   onSaveSettings,
   onRunBatchSync,
   onRestoreComplete,
@@ -73,10 +92,81 @@ export const SettingsScreen: React.FC<Props> = ({
   const [showGasCode, setShowGasCode] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [logoUploading, setLogoUploading] = useState(false);
+  const [logoAuthAction, setLogoAuthAction] = useState<'upload' | 'reset' | null>(null);
+  const [logoAuthPassword, setLogoAuthPassword] = useState('');
+  const [logoAuthShowPw, setLogoAuthShowPw] = useState(false);
+  const [logoAuthError, setLogoAuthError] = useState('');
+  const [logoAuthChecking, setLogoAuthChecking] = useState(false);
+
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberLabel, setMemberLabel] = useState('');
+  const [memberRole, setMemberRole] = useState<UserRole>('cashier');
+  const [memberSaving, setMemberSaving] = useState(false);
+
   const restoreRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
 
   const pendingCount = syncQueue.filter((q) => q.status !== 'synced').length;
+
+  useEffect(() => {
+    setForm((prev) =>
+      prev.customLogoDataUrl === settings.customLogoDataUrl &&
+      prev.theme === settings.theme &&
+      prev.lastSyncAt === settings.lastSyncAt
+        ? prev
+        : {
+            ...prev,
+            customLogoDataUrl: settings.customLogoDataUrl,
+            theme: settings.theme,
+            lastSyncAt: settings.lastSyncAt,
+          },
+    );
+  }, [settings.customLogoDataUrl, settings.theme, settings.lastSyncAt]);
+
+  const openLogoAuth = (action: 'upload' | 'reset') => {
+    setLogoAuthAction(action);
+    setLogoAuthPassword('');
+    setLogoAuthShowPw(false);
+    setLogoAuthError('');
+  };
+
+  const closeLogoAuth = () => {
+    setLogoAuthAction(null);
+    setLogoAuthPassword('');
+    setLogoAuthShowPw(false);
+    setLogoAuthError('');
+  };
+
+  const handleConfirmLogoAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLogoAuthError('');
+    if (!logoAuthPassword) {
+      setLogoAuthError('Masukkan password otorisasi.');
+      return;
+    }
+    setLogoAuthChecking(true);
+    try {
+      const ok = await verifyLogoPassword(logoAuthPassword);
+      if (!ok) {
+        setLogoAuthError('Password otorisasi salah.');
+        return;
+      }
+      const action = logoAuthAction;
+      closeLogoAuth();
+      if (action === 'upload') {
+        window.setTimeout(() => logoInputRef.current?.click(), 50);
+      } else if (action === 'reset') {
+        const next: StoreSettings = { ...form, customLogoDataUrl: undefined };
+        setForm(next);
+        onSaveSettings(next);
+        onToast('Logo aplikasi dikembalikan ke ikon default.', 'info');
+      }
+    } catch {
+      setLogoAuthError('Gagal memverifikasi password.');
+    } finally {
+      setLogoAuthChecking(false);
+    }
+  };
 
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -92,17 +182,30 @@ export const SettingsScreen: React.FC<Props> = ({
       const next: StoreSettings = { ...form, customLogoDataUrl: res.dataUrl };
       setForm(next);
       onSaveSettings(next);
-      onToast('Logo aplikasi diperbarui di seluruh aplikasi & struk cetak.', 'success');
+      onToast('Logo aplikasi diperbarui di seluruh perangkat, login, ikon layar depan & struk.', 'success');
     } finally {
       setLogoUploading(false);
     }
   };
 
-  const handleResetLogo = () => {
-    const next: StoreSettings = { ...form, customLogoDataUrl: undefined };
-    setForm(next);
-    onSaveSettings(next);
-    onToast('Logo aplikasi dikembalikan ke ikon default.', 'info');
+  const handleAddMemberSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanEmail = memberEmail.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      onToast('Masukkan alamat Gmail yang valid.', 'error');
+      return;
+    }
+    setMemberSaving(true);
+    try {
+      const ok = await onAddStoreMember(cleanEmail, memberLabel.trim(), memberRole);
+      if (ok) {
+        setMemberEmail('');
+        setMemberLabel('');
+        setMemberRole('cashier');
+      }
+    } finally {
+      setMemberSaving(false);
+    }
   };
 
   const handleSave = (e: React.FormEvent) => {
@@ -216,10 +319,11 @@ export const SettingsScreen: React.FC<Props> = ({
                 <span>Logo &amp; Ikon Aplikasi (Seluruh Aplikasi)</span>
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Otomatis diterapkan pada ikon tab browser, layar login, sidebar, serta header struk/nota cetak thermal &amp; A4.
+                Otomatis tersinkronisasi ke semua HP/PC: layar login, sidebar, ikon tab browser, ikon layar depan (Add to Home Screen / Desktop), serta struk cetak.
               </p>
-              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1">
-                Format: PNG, JPG, WebP, atau SVG (otomatis dioptimalkan maks. 256×256 piksel).
+              <p className="text-[11px] text-slate-400 dark:text-slate-500 mt-1 flex items-center gap-1">
+                <Lock className="w-3 h-3 shrink-0" />
+                <span>Dilindungi password otorisasi · PNG, JPG, WebP, atau SVG (maks. 192×192 px).</span>
               </p>
             </div>
           </div>
@@ -234,7 +338,7 @@ export const SettingsScreen: React.FC<Props> = ({
             <button
               type="button"
               disabled={logoUploading}
-              onClick={() => logoInputRef.current?.click()}
+              onClick={() => openLogoAuth('upload')}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold"
             >
               <Upload className="w-3.5 h-3.5" />
@@ -243,7 +347,7 @@ export const SettingsScreen: React.FC<Props> = ({
             {form.customLogoDataUrl && (
               <button
                 type="button"
-                onClick={handleResetLogo}
+                onClick={() => openLogoAuth('reset')}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -579,6 +683,146 @@ export const SettingsScreen: React.FC<Props> = ({
           </div>
         </div>
 
+        {/* Multi-device Gmail Access Management */}
+        {cloudUserEmail && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/60 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Smartphone className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  <span>Akun Gmail Multi-Perangkat (HP Kasir / Admin Lain)</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                  {linkedStoreLabel
+                    ? `Perangkat ini terhubung ke toko bersama (${linkedStoreLabel}).`
+                    : 'Daftarkan Gmail perangkat lain agar HP kasir atau laptop admin membuka database toko yang sama secara live & real-time.'}
+                </p>
+              </div>
+            </div>
+
+            {isStoreManager && (
+              <form onSubmit={handleAddMemberSubmit} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                <input
+                  type="email"
+                  required
+                  value={memberEmail}
+                  onChange={(e) => setMemberEmail(e.target.value)}
+                  placeholder="Email Gmail perangkat lain"
+                  className="sm:col-span-5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+                />
+                <input
+                  type="text"
+                  value={memberLabel}
+                  onChange={(e) => setMemberLabel(e.target.value)}
+                  placeholder="Label (mis. HP Kasir 1)"
+                  className="sm:col-span-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs"
+                />
+                <select
+                  value={memberRole}
+                  onChange={(e) => setMemberRole(e.target.value as UserRole)}
+                  className="sm:col-span-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs"
+                >
+                  <option value="cashier">Kasir</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={memberSaving}
+                  className="sm:col-span-2 inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>{memberSaving ? '...' : 'Tambah'}</span>
+                </button>
+              </form>
+            )}
+
+            {storeMembers.length === 0 ? (
+              <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                Belum ada perangkat Gmail lain yang didaftarkan. Perangkat lain juga dapat masuk dengan Gmail utama toko ini.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                {storeMembers.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/70 dark:bg-slate-900/50"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {m.label || m.email}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono">
+                        {m.email}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                          m.role === 'admin'
+                            ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300'
+                            : 'bg-teal-100 text-teal-800 dark:bg-teal-950 dark:text-teal-300'
+                        }`}
+                      >
+                        {m.role === 'admin' ? 'Admin' : 'Kasir'}
+                      </span>
+                      {isStoreManager && (
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveStoreMember(m.id)}
+                          aria-label={`Hapus akses ${m.email}`}
+                          className="p-1 rounded text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Info domain & konfigurasi deploy GitHub / Vercel */}
+        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 px-4 py-3 text-[11px] text-slate-600 dark:text-slate-400 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              Domain Aktif &amp; Konfigurasi Deploy (GitHub / Vercel)
+            </span>
+            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+              Project: {activeFirebaseMeta.projectId || '-'} · DB: {activeFirebaseMeta.firestoreDatabaseId}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span>Domain saat ini:</span>
+            <code className="px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-slate-900 dark:text-slate-100">
+              {activeFirebaseMeta.hostname || 'localhost'}
+            </code>
+            <button
+              type="button"
+              onClick={() => {
+                if (activeFirebaseMeta.hostname) {
+                  void navigator.clipboard?.writeText(activeFirebaseMeta.hostname);
+                  onToast(`Domain "${activeFirebaseMeta.hostname}" disalin.`, 'success');
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+            >
+              <Copy className="w-3 h-3" />
+              <span>Salin Domain</span>
+            </button>
+          </div>
+          <p className="leading-relaxed">
+            Agar Firebase aktif di Vercel, pastikan domain Vercel ditambahkan ke{' '}
+            <strong className="text-slate-800 dark:text-slate-200">
+              Firebase Console → Authentication → Settings → Authorized domains
+            </strong>
+            {activeFirebaseMeta.usingEnvOverride
+              ? ' (menggunakan VITE_FIREBASE_*).'
+              : ' (menggunakan firebase-applet-config.json).'}
+          </p>
+        </div>
+
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
           <div>
             <label htmlFor="sync-mode" className="block text-xs font-medium mb-1">Backend Target</label>
@@ -726,6 +970,96 @@ export const SettingsScreen: React.FC<Props> = ({
           </button>
         </form>
       </div>
+
+      {/* Password Authorization Modal for Logo Changes */}
+      {logoAuthAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="logo-auth-title"
+        >
+          <form
+            onSubmit={handleConfirmLogoAuth}
+            className="w-full max-w-sm rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-8 h-8 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400 flex items-center justify-center shrink-0">
+                  <Lock className="w-4 h-4" />
+                </span>
+                <div>
+                  <h3 id="logo-auth-title" className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                    {logoAuthAction === 'reset' ? 'Verifikasi Reset Logo' : 'Verifikasi Ubah Logo'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Masukkan password otorisasi untuk melanjutkan.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeLogoAuth}
+                aria-label="Tutup dialog"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label htmlFor="logo-auth-pw" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Password Otorisasi
+              </label>
+              <div className="relative">
+                <input
+                  id="logo-auth-pw"
+                  type={logoAuthShowPw ? 'text' : 'password'}
+                  autoFocus
+                  autoComplete="off"
+                  value={logoAuthPassword}
+                  onChange={(e) => {
+                    setLogoAuthPassword(e.target.value);
+                    if (logoAuthError) setLogoAuthError('');
+                  }}
+                  placeholder="Masukkan password"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-9 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => setLogoAuthShowPw((p) => !p)}
+                  aria-label={logoAuthShowPw ? 'Sembunyikan password' : 'Tampilkan password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  {logoAuthShowPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              {logoAuthError && (
+                <p className="mt-1.5 text-xs text-red-600 dark:text-red-400 font-medium" role="alert">
+                  {logoAuthError}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={closeLogoAuth}
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={logoAuthChecking}
+                className="px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-semibold"
+              >
+                {logoAuthChecking ? 'Memeriksa...' : 'Verifikasi'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

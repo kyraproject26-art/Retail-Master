@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Printer, MessageCircle, Bluetooth, X } from 'lucide-react';
+import { Printer, MessageCircle, Bluetooth, X, Download, Image as ImageIcon, ExternalLink, FileText } from 'lucide-react';
 import type { PrintPaperSize, StoreSettings, Transaction } from '../types';
 import { formatDateTime, formatRupiah } from '../lib/format';
 import {
@@ -9,6 +9,14 @@ import {
   printViaWebBluetooth,
   triggerBrowserPrint,
 } from '../lib/hardware';
+import {
+  buildWhatsAppCaption,
+  canNativeShareJpgFile,
+  downloadReceiptJpg,
+  formatFileSizeKb,
+  renderReceiptToJpg,
+  type RenderedReceiptJpg,
+} from '../lib/receiptImage';
 
 interface Props {
   transaction: Transaction;
@@ -282,8 +290,46 @@ export const ReceiptPrintModal: React.FC<Props> = ({
   onToast,
 }) => {
   const [paper, setPaper] = useState<PrintPaperSize>(settings.defaultPaperSize);
+  const [previewMode, setPreviewMode] = useState<'html' | 'jpg'>('html');
   const [waPhone, setWaPhone] = useState(defaultCustomerPhone);
   const [printingBt, setPrintingBt] = useState(false);
+  const [jpgState, setJpgState] = useState<{
+    loading: boolean;
+    data: RenderedReceiptJpg | null;
+    error: string | null;
+  }>({ loading: true, data: null, error: null });
+  const [sendingWa, setSendingWa] = useState(false);
+  const [waNotice, setWaNotice] = useState<{
+    filename: string;
+    sizeBytes: number;
+    waUrl: string;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setJpgState({ loading: true, data: null, error: null });
+    setWaNotice(null);
+
+    renderReceiptToJpg(transaction, settings, paper, 0.92)
+      .then((res) => {
+        if (!cancelled) {
+          setJpgState({ loading: false, data: res, error: null });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setJpgState({
+            loading: false,
+            data: null,
+            error: err instanceof Error ? err.message : 'Gagal membuat gambar struk JPG.',
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [transaction, settings, paper]);
 
   const handleBluetoothPrint = async () => {
     setPrintingBt(true);
@@ -301,8 +347,63 @@ export const ReceiptPrintModal: React.FC<Props> = ({
     }
   };
 
-  const waText = buildWhatsAppReceiptText(transaction, settings);
-  const waUrl = buildWhatsAppUrl(waPhone, waText);
+  const ensureJpg = async (): Promise<RenderedReceiptJpg> => {
+    if (jpgState.data) return jpgState.data;
+    const rendered = await renderReceiptToJpg(transaction, settings, paper, 0.92);
+    setJpgState({ loading: false, data: rendered, error: null });
+    return rendered;
+  };
+
+  const handleDownloadJpg = async () => {
+    try {
+      const rendered = await ensureJpg();
+      downloadReceiptJpg(rendered.blob, rendered.filename);
+      onToast(`Gambar struk ${rendered.filename} (${formatFileSizeKb(rendered.sizeBytes)}) berhasil diunduh.`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal mengunduh gambar struk JPG.', 'error');
+    }
+  };
+
+  const shortCaption = buildWhatsAppCaption(transaction, settings);
+  const shortWaUrl = buildWhatsAppUrl(waPhone, shortCaption);
+
+  const handleSendWhatsAppJpg = async () => {
+    setSendingWa(true);
+    try {
+      const rendered = await ensureJpg();
+      const jpgFile = new File([rendered.blob], rendered.filename, { type: 'image/jpeg' });
+
+      if (canNativeShareJpgFile(jpgFile)) {
+        try {
+          await navigator.share({
+            files: [jpgFile],
+            title: rendered.filename,
+            text: shortCaption,
+          });
+          onToast(`Gambar struk JPG (${rendered.filename}) siap dikirim ke WhatsApp.`, 'success');
+          return;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return;
+          }
+          // Fall through to download + chat link if native share fails
+        }
+      }
+
+      downloadReceiptJpg(rendered.blob, rendered.filename);
+      setWaNotice({
+        filename: rendered.filename,
+        sizeBytes: rendered.sizeBytes,
+        waUrl: shortWaUrl,
+      });
+      setPreviewMode('jpg');
+      onToast(`Struk JPG (${rendered.filename}) diunduh. Lampirkan file tersebut di chat WhatsApp.`, 'success');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Gagal menyiapkan gambar struk JPG.', 'error');
+    } finally {
+      setSendingWa(false);
+    }
+  };
 
   const portalRoot = document.getElementById('print-portal');
   const printClass =
@@ -324,7 +425,7 @@ export const ReceiptPrintModal: React.FC<Props> = ({
         aria-modal="true"
         aria-label="Cetak Struk Transaksi"
       >
-        <div className="w-full max-w-2xl max-h-[92vh] flex flex-col rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="w-full max-w-3xl max-h-[92vh] flex flex-col rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
           <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="font-display font-semibold text-base text-slate-900 dark:text-white">
@@ -344,24 +445,56 @@ export const ReceiptPrintModal: React.FC<Props> = ({
             </button>
           </div>
 
-          <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50 dark:bg-slate-950/40">
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg" role="tablist" aria-label="Ukuran Kertas">
-              {(['58mm', '80mm', 'a4'] as PrintPaperSize[]).map((sz) => (
+          <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5 bg-slate-50 dark:bg-slate-950/40">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg" role="tablist" aria-label="Ukuran Kertas">
+                {(['58mm', '80mm', 'a4'] as PrintPaperSize[]).map((sz) => (
+                  <button
+                    key={sz}
+                    type="button"
+                    role="tab"
+                    aria-selected={paper === sz}
+                    onClick={() => setPaper(sz)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      paper === sz
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {sz === 'a4' ? 'Invoice A4' : `Thermal ${sz}`}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-lg" role="tablist" aria-label="Mode Pratinjau">
                 <button
-                  key={sz}
                   type="button"
                   role="tab"
-                  aria-selected={paper === sz}
-                  onClick={() => setPaper(sz)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    paper === sz
+                  aria-selected={previewMode === 'html'}
+                  onClick={() => setPreviewMode('html')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    previewMode === 'html'
                       ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
-                  {sz === 'a4' ? 'Invoice A4' : `Thermal ${sz}`}
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Struk</span>
                 </button>
-              ))}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={previewMode === 'jpg'}
+                  onClick={() => setPreviewMode('jpg')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    previewMode === 'jpg'
+                      ? 'bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Gambar JPG</span>
+                </button>
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -393,30 +526,95 @@ export const ReceiptPrintModal: React.FC<Props> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto bg-slate-100 dark:bg-slate-950 p-5">
-            <div className="border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto bg-white">
-              <ReceiptContent tx={transaction} settings={settings} paper={paper} />
-            </div>
+            {previewMode === 'jpg' ? (
+              <div className="flex flex-col items-center gap-2.5">
+                {jpgState.loading && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 py-10">
+                    Menyiapkan gambar struk berformat JPG...
+                  </p>
+                )}
+                {jpgState.error && (
+                  <p className="text-xs text-red-600 dark:text-red-400 py-6">{jpgState.error}</p>
+                )}
+                {jpgState.data && (
+                  <>
+                    <div className="border border-slate-200 dark:border-slate-800 shadow-sm bg-white overflow-hidden">
+                      <img
+                        src={jpgState.data.dataUrl}
+                        alt={`Pratinjau ${jpgState.data.filename}`}
+                        className="block max-w-full h-auto mx-auto"
+                        style={{ maxWidth: paper === 'a4' ? '100%' : paper === '80mm' ? '340px' : '270px' }}
+                      />
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      {jpgState.data.filename} · JPEG · {jpgState.data.width}×{jpgState.data.height}px · {formatFileSizeKb(jpgState.data.sizeBytes)}
+                    </p>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto bg-white">
+                <ReceiptContent tx={transaction} settings={settings} paper={paper} />
+              </div>
+            )}
           </div>
 
-          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            <label htmlFor="wa-phone-input" className="sr-only">Nomor WhatsApp pelanggan</label>
-            <input
-              id="wa-phone-input"
-              type="tel"
-              value={waPhone}
-              onChange={(e) => setWaPhone(e.target.value)}
-              placeholder="Nomor WA pelanggan (opsional, mis. 0812...)"
-              className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            />
-            <a
-              href={waUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2 text-sm whitespace-nowrap shrink-0 transition-colors"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>Kirim WhatsApp</span>
-            </a>
+          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            {waNotice && (
+              <div className="rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-emerald-900 dark:text-emerald-200 truncate">
+                    {waNotice.filename} ({formatFileSizeKb(waNotice.sizeBytes)}) telah diunduh
+                  </p>
+                  <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+                    Buka chat WhatsApp lalu lampirkan gambar JPG yang baru diunduh.
+                  </p>
+                </div>
+                <a
+                  href={waNotice.waUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold px-3 py-1.5 whitespace-nowrap shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Buka Chat WA</span>
+                </a>
+              </div>
+            )}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <label htmlFor="wa-phone-input" className="sr-only">Nomor WhatsApp pelanggan</label>
+              <input
+                id="wa-phone-input"
+                type="tel"
+                value={waPhone}
+                onChange={(e) => setWaPhone(e.target.value)}
+                placeholder="Nomor WA pelanggan (opsional, mis. 0812...)"
+                className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              />
+              <button
+                type="button"
+                onClick={handleDownloadJpg}
+                disabled={jpgState.loading}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold px-3 py-2 text-xs whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                <Download className="w-4 h-4" />
+                <span>Unduh JPG</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleSendWhatsAppJpg}
+                disabled={sendingWa || jpgState.loading}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold px-4 py-2 text-sm whitespace-nowrap shrink-0 transition-colors disabled:opacity-60"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>{sendingWa ? 'Menyiapkan JPG...' : 'Kirim JPG ke WA'}</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {jpgState.data
+                ? `Format WhatsApp: Gambar JPG (${jpgState.data.filename} · ${formatFileSizeKb(jpgState.data.sizeBytes)}). Di HP langsung terlampir ke WA; di PC otomatis terunduh untuk dilampirkan.`
+                : 'Format WhatsApp: Gambar struk berformat JPG (bukan teks biasa).'}
+            </p>
           </div>
         </div>
       </div>

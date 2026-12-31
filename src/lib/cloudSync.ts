@@ -14,6 +14,7 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { makeEmailKey } from './securityHelpers';
 import type {
   ActiveCashierSession,
   BackupSlotMeta,
@@ -24,6 +25,7 @@ import type {
   RestockRecord,
   Shift,
   StockOpnameRecord,
+  StoreMember,
   StoreSettings,
   SyncQueueItem,
   Transaction,
@@ -31,6 +33,13 @@ import type {
   YearlyArchive,
 } from '../types';
 import type { AllAppData } from './db';
+
+function sanitizeLogoDataUrl(val: unknown): string {
+  if (typeof val === 'string' && val.startsWith('data:image/') && val.length <= 145000) {
+    return val;
+  }
+  return '';
+}
 
 const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 
@@ -90,6 +99,7 @@ export async function ensureStoreProfile(
         openingBankBalance: num(settings.openingBankBalance),
         autoFocusScanner: Boolean(settings.autoFocusScanner),
         theme: settings.theme,
+        customLogoDataUrl: sanitizeLogoDataUrl(settings.customLogoDataUrl),
         initialized: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -97,6 +107,7 @@ export async function ensureStoreProfile(
       return { isNew: true };
     }
     const d = snap.data();
+    const logoVal = sanitizeLogoDataUrl(d.customLogoDataUrl);
     return {
       isNew: !d.initialized,
       remoteSettings: {
@@ -111,6 +122,7 @@ export async function ensureStoreProfile(
         openingBankBalance: typeof d.openingBankBalance === 'number' ? d.openingBankBalance : settings.openingBankBalance,
         autoFocusScanner: typeof d.autoFocusScanner === 'boolean' ? d.autoFocusScanner : settings.autoFocusScanner,
         theme: d.theme === 'dark' || d.theme === 'light' ? d.theme : settings.theme,
+        customLogoDataUrl: logoVal || undefined,
       },
     };
   } catch (error) {
@@ -140,6 +152,7 @@ export async function saveStoreSettingsToCloud(uid: string, email: string, setti
       openingBankBalance: num(settings.openingBankBalance),
       autoFocusScanner: Boolean(settings.autoFocusScanner),
       theme: settings.theme,
+      customLogoDataUrl: sanitizeLogoDataUrl(settings.customLogoDataUrl),
       initialized: true,
       updatedAt: serverTimestamp(),
     });
@@ -367,6 +380,12 @@ function resolveEntityTarget(
         data: mapShift(uid, payload as Shift),
         updatableFields: ['closedAt', 'expectedClosingCash', 'actualClosingCash', 'cashDifference', 'notes', 'status'],
       };
+    case 'user':
+      return {
+        col: 'cashiers',
+        data: mapCashier(uid, payload as User),
+        updatableFields: ['username', 'name', 'passwordHash', 'salt', 'isActive', 'updatedIso'],
+      };
     default:
       return null;
   }
@@ -576,6 +595,102 @@ export async function syncCashierToCloud(uid: string, u: User): Promise<void> {
   }
 }
 
+export async function lookupLinkedStoreIdForEmail(
+  email: string,
+): Promise<{ storeId: string; role: 'admin' | 'cashier'; label: string } | null> {
+  const key = makeEmailKey(email);
+  if (!key) return null;
+  try {
+    const snap = await getDoc(doc(db, 'memberDirectory', key));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    const storeId = typeof d.storeId === 'string' ? d.storeId.trim() : '';
+    if (!storeId) return null;
+    return {
+      storeId,
+      role: d.role === 'admin' ? 'admin' : 'cashier',
+      label: typeof d.label === 'string' ? d.label : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function addStoreMember(
+  storeIdRaw: string,
+  emailRaw: string,
+  labelRaw: string,
+  role: 'admin' | 'cashier',
+): Promise<StoreMember> {
+  const storeId = safeId(storeIdRaw);
+  const email = emailRaw.trim().toLowerCase();
+  const key = makeEmailKey(email);
+  if (!email || !email.includes('@') || !key) {
+    throw new Error('Alamat Gmail tidak valid.');
+  }
+  const label = trunc(labelRaw.trim() || email.split('@')[0], 80);
+  const addedIso = new Date().toISOString();
+  const memberRef = doc(db, 'stores', storeId, 'members', key);
+  const dirRef = doc(db, 'memberDirectory', key);
+
+  try {
+    const memberSnap = await getDoc(memberRef);
+    if (!memberSnap.exists()) {
+      await setDoc(memberRef, {
+        id: key,
+        ownerId: storeId,
+        email: trunc(email, 160),
+        label,
+        role,
+        addedIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(memberRef, {
+        label,
+        role,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const dirSnap = await getDoc(dirRef);
+    if (!dirSnap.exists()) {
+      await setDoc(dirRef, {
+        id: key,
+        storeId,
+        email: trunc(email, 160),
+        label,
+        role,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(dirRef, {
+        email: trunc(email, 160),
+        label,
+        role,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return { id: key, email, label, role, addedAt: addedIso };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `stores/${storeId}/members/${key}`);
+  }
+}
+
+export async function removeStoreMember(storeIdRaw: string, memberIdRaw: string): Promise<void> {
+  const storeId = safeId(storeIdRaw);
+  const memberId = safeId(memberIdRaw);
+  try {
+    await deleteDoc(doc(db, 'stores', storeId, 'members', memberId));
+    await deleteDoc(doc(db, 'memberDirectory', memberId)).catch(() => undefined);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `stores/${storeId}/members/${memberId}`);
+  }
+}
+
 export async function setActiveCashierSessionInCloud(
   uid: string,
   session: ActiveCashierSession | null,
@@ -721,6 +836,7 @@ export interface RealtimeStoreCallbacks {
   onActiveCashierSession?: (session: ActiveCashierSession | null) => void;
   onYearlyArchives?: (items: YearlyArchive[]) => void;
   onBackupMetas?: (items: BackupSlotMeta[]) => void;
+  onStoreMembers?: (items: StoreMember[]) => void;
   onSettings?: (partial: Partial<StoreSettings>) => void;
 }
 
@@ -763,6 +879,7 @@ export function subscribeStoreRealtime(
         (snap) => {
           if (!snap.exists()) return;
           const d = snap.data();
+          const logoVal = sanitizeLogoDataUrl(d.customLogoDataUrl);
           cb.onSettings?.({
             storeName: typeof d.storeName === 'string' ? d.storeName : undefined,
             storeAddress: typeof d.storeAddress === 'string' ? d.storeAddress : undefined,
@@ -775,6 +892,7 @@ export function subscribeStoreRealtime(
             openingBankBalance: typeof d.openingBankBalance === 'number' ? d.openingBankBalance : undefined,
             autoFocusScanner: typeof d.autoFocusScanner === 'boolean' ? d.autoFocusScanner : undefined,
             theme: d.theme === 'dark' || d.theme === 'light' ? d.theme : undefined,
+            customLogoDataUrl: logoVal || undefined,
           });
         },
         (error) => {
@@ -1082,6 +1200,22 @@ export function subscribeStoreRealtime(
             syncStatus: 'synced' as const,
           }))
           .sort((a, b) => a.slotNumber - b.slotNumber),
+      ),
+    );
+  }
+
+  if (cb.onStoreMembers) {
+    bind('members', 50, (rows) =>
+      cb.onStoreMembers?.(
+        rows
+          .map((d) => ({
+            id: String(d.id),
+            email: String(d.email || ''),
+            label: String(d.label || ''),
+            role: (d.role === 'admin' ? 'admin' : 'cashier') as StoreMember['role'],
+            addedAt: String(d.addedIso || new Date().toISOString()),
+          }))
+          .sort((a, b) => a.email.localeCompare(b.email)),
       ),
     );
   }

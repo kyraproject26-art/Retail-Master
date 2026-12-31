@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, User as UserIcon, Eye, EyeOff, ArrowRight, ShieldCheck } from 'lucide-react';
+import { Lock, User as UserIcon, Eye, EyeOff, ArrowRight } from 'lucide-react';
 import type { ActiveCashierSession, User } from '../types';
 import { verifyPassword } from '../lib/auth';
 import { checkCashierLoginAllowed } from '../lib/sessionLock';
@@ -62,16 +62,10 @@ export const LoginScreen: React.FC<Props> = ({
     }
   };
 
-  const quickFill = (u: string, p: string) => {
-    setUsername(u);
-    setPassword(p);
-    setError('');
-  };
-
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
+    <div className="min-h-[100dvh] flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Left Form Panel */}
-      <div className="flex-1 flex flex-col justify-center px-6 py-10 sm:px-12 lg:px-20 max-w-2xl mx-auto w-full">
+      <div className="flex-1 flex flex-col justify-center px-5 py-8 sm:px-10 lg:px-16 xl:px-20 max-w-2xl mx-auto w-full">
         <div className="mb-10">
           <div className="flex items-center gap-3 mb-6">
             <img
@@ -115,7 +109,7 @@ export const LoginScreen: React.FC<Props> = ({
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="contoh: admin atau kasir1"
+                placeholder="Masukkan username"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 pl-10 pr-4 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600"
               />
             </div>
@@ -162,39 +156,6 @@ export const LoginScreen: React.FC<Props> = ({
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
-
-        <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 max-w-md w-full">
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-3 flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-            <span>Akun awal siap uji (segera ubah password di menu Pengaturan):</span>
-          </p>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => quickFill('admin', 'admin123')}
-              className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-teal-600 dark:hover:border-teal-500 px-3.5 py-2.5 transition-colors"
-            >
-              <span className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                ADMINISTRATOR
-              </span>
-              <span className="block text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-                admin / admin123
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => quickFill('kasir1', 'kasir123')}
-              className="text-left rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-teal-600 dark:hover:border-teal-500 px-3.5 py-2.5 transition-colors"
-            >
-              <span className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Kasir (Siti Rahma)
-              </span>
-              <span className="block text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-                kasir1 / kasir123
-              </span>
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* Right Visual Editorial Panel */}
