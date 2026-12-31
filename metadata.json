@@ -1,0 +1,6 @@
+{
+  "name": "Retail Master",
+  "description": "Aplikasi kasir Point of Sale (POS) dan akuntansi retail profesional offline-first dengan manajemen stok, kalkulator margin, buku kas terpadu, cetak struk thermal/A4, dan sinkronisasi Google Sheets.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

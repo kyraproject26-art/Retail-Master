@@ -1,0 +1,365 @@
+{
+  "entities": {
+    "StoreProfile": {
+      "title": "StoreProfile",
+      "description": "Identitas toko dan konfigurasi sinkronisasi cloud per pemilik toko Retail Master.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "storeAddress": { "type": "string", "maxLength": 240 },
+        "storePhone": { "type": "string", "maxLength": 40 },
+        "receiptFooter": { "type": "string", "maxLength": 300 },
+        "taxEnabled": { "type": "boolean" },
+        "taxRate": { "type": "number" },
+        "defaultPaperSize": { "type": "string", "enum": ["58mm", "80mm", "a4"] },
+        "openingCashBalance": { "type": "number" },
+        "openingBankBalance": { "type": "number" },
+        "autoFocusScanner": { "type": "boolean" },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "initialized": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ownerEmail", "storeName", "storeAddress", "storePhone", "receiptFooter", "taxEnabled", "taxRate", "defaultPaperSize", "openingCashBalance", "openingBankBalance", "autoFocusScanner", "theme", "initialized", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Data barang inventori toko dengan harga modal, harga jual, stok, dan grosir bertingkat.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "barcode": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "maxLength": 40 },
+        "costPrice": { "type": "number" },
+        "sellPrice": { "type": "number" },
+        "stock": { "type": "number" },
+        "minStock": { "type": "number" },
+        "expiryDate": { "type": "string", "maxLength": 20 },
+        "tiers": { "type": "array", "description": "Maksimal 10 tingkat harga grosir." },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "updatedIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "barcode", "name", "category", "unit", "costPrice", "sellPrice", "stock", "minStock", "tiers", "createdIso", "updatedIso", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Rekam transaksi penjualan POS (JUAL) lengkap dengan item, diskon, PPN, dan pembayaran.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNo": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "txCreatedIso": { "type": "string", "maxLength": 40 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "userRole": { "type": "string", "enum": ["admin", "cashier"] },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "items": { "type": "array", "description": "Maksimal 100 baris item per nota." },
+        "subtotal": { "type": "number" },
+        "itemDiscountsTotal": { "type": "number" },
+        "orderDiscountType": { "type": "string", "enum": ["nominal", "percent"] },
+        "orderDiscountValue": { "type": "number" },
+        "orderDiscountAmount": { "type": "number" },
+        "taxEnabled": { "type": "boolean" },
+        "taxRate": { "type": "number" },
+        "taxAmount": { "type": "number" },
+        "total": { "type": "number" },
+        "totalCogs": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["tunai", "qris", "debit", "transfer", "kasbon"] },
+        "amountPaid": { "type": "number" },
+        "changeAmount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "invoiceNo", "txCreatedIso", "userId", "userName", "userRole", "items", "subtotal", "itemDiscountsTotal", "orderDiscountType", "orderDiscountValue", "orderDiscountAmount", "taxEnabled", "taxRate", "taxAmount", "total", "totalCogs", "paymentMethod", "amountPaid", "changeAmount", "createdAt", "updatedAt"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Data pelanggan dan saldo kasbon/piutang toko (mengandung PII, terisolasi per pemilik).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 240 },
+        "debtBalance": { "type": "number" },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "updatedIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "phone", "address", "debtBalance", "createdIso", "updatedIso", "createdAt", "updatedAt"]
+    },
+    "KasbonPayment": {
+      "title": "KasbonPayment",
+      "description": "Riwayat pelunasan kasbon pelanggan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["tunai", "transfer", "qris"] },
+        "fundSource": { "type": "string", "enum": ["kas_laci", "bank_qris"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "customerId", "customerName", "amount", "paymentMethod", "fundSource", "userId", "userName", "createdIso", "createdAt", "updatedAt"]
+    },
+    "RestockRecord": {
+      "title": "RestockRecord",
+      "description": "Riwayat pembelian/kulakan stok masuk dari supplier.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceRef": { "type": "string", "maxLength": 80 },
+        "supplierName": { "type": "string", "maxLength": 160 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "qty": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "costMethod": { "type": "string", "enum": ["latest", "average"] },
+        "fundSource": { "type": "string", "enum": ["kas_laci", "bank_qris"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "invoiceRef", "supplierName", "productId", "productName", "qty", "unitCost", "totalCost", "costMethod", "fundSource", "userId", "userName", "createdIso", "createdAt", "updatedAt"]
+    },
+    "StockOpnameRecord": {
+      "title": "StockOpnameRecord",
+      "description": "Catatan penyesuaian stok opname.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "items": { "type": "array", "description": "Maksimal 200 item per opname." },
+        "totalDiffValue": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "createdIso", "userId", "userName", "items", "totalDiffValue", "createdAt", "updatedAt"]
+    },
+    "CashEntry": {
+      "title": "CashEntry",
+      "description": "Buku kas terpadu pemasukan dan pengeluaran.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "type": { "type": "string", "enum": ["in", "out"] },
+        "category": { "type": "string", "enum": ["penjualan_tunai", "penjualan_nontunai", "pelunasan_kasbon", "pemasukan_lain", "kulakan", "retur", "operasional_laci", "operasional_umum"] },
+        "fundSource": { "type": "string", "enum": ["kas_laci", "bank_qris"] },
+        "amount": { "type": "number" },
+        "description": { "type": "string", "maxLength": 240 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "userRole": { "type": "string", "enum": ["admin", "cashier"] },
+        "shiftId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "createdIso", "type", "category", "fundSource", "amount", "description", "userId", "userName", "userRole", "createdAt", "updatedAt"]
+    },
+    "Shift": {
+      "title": "Shift",
+      "description": "Data buka/tutup shift dan laci kas kasir.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "userRole": { "type": "string", "enum": ["admin", "cashier"] },
+        "openedAt": { "type": "string", "maxLength": 40 },
+        "closedAt": { "type": "string", "maxLength": 40 },
+        "openingCash": { "type": "number" },
+        "expectedClosingCash": { "type": "number" },
+        "actualClosingCash": { "type": "number" },
+        "cashDifference": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "userId", "userName", "userRole", "openedAt", "openingCash", "status", "createdAt", "updatedAt"]
+    },
+    "CashierAccount": {
+      "title": "CashierAccount",
+      "description": "Akun staf kasir toko yang dikelola oleh Admin Utama.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "cashier"] },
+        "passwordHash": { "type": "string", "maxLength": 256 },
+        "salt": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "updatedIso": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "username", "name", "role", "passwordHash", "salt", "isActive", "createdIso", "updatedIso", "createdAt", "updatedAt"]
+    },
+    "ActiveSession": {
+      "title": "ActiveSession",
+      "description": "Pengunci sesi aktif agar hanya 1 akun kasir dan 1 Admin yang dapat login bersamaan.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 120 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "loggedInIso": { "type": "string", "maxLength": 40 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "userId", "username", "name", "deviceId", "loggedInIso", "isActive", "createdAt", "updatedAt"]
+    },
+    "YearlyArchive": {
+      "title": "YearlyArchive",
+      "description": "Ringkasan arsip tahunan hemat penyimpanan per pemilik toko.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "year": { "type": "number" },
+        "archivedIso": { "type": "string", "maxLength": 40 },
+        "archivedBy": { "type": "string", "maxLength": 120 },
+        "txCount": { "type": "number" },
+        "restockCount": { "type": "number" },
+        "cashEntryCount": { "type": "number" },
+        "opnameCount": { "type": "number" },
+        "shiftCount": { "type": "number" },
+        "auditCount": { "type": "number" },
+        "totalOmzet": { "type": "number" },
+        "totalCogs": { "type": "number" },
+        "grossProfit": { "type": "number" },
+        "totalPurchases": { "type": "number" },
+        "totalCashIn": { "type": "number" },
+        "totalCashOut": { "type": "number" },
+        "totalOperationalExpense": { "type": "number" },
+        "totalOpnameLoss": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "cashDeltaDrawer": { "type": "number" },
+        "cashDeltaBank": { "type": "number" },
+        "paymentBreakdown": { "type": "object" },
+        "topProducts": { "type": "array", "description": "Maksimal 10 produk terlaris." },
+        "bytesSaved": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "year", "archivedIso", "archivedBy", "txCount", "restockCount", "cashEntryCount", "opnameCount", "shiftCount", "auditCount", "totalOmzet", "totalCogs", "grossProfit", "totalPurchases", "totalCashIn", "totalCashOut", "totalOperationalExpense", "totalOpnameLoss", "netProfit", "cashDeltaDrawer", "cashDeltaBank", "paymentBreakdown", "topProducts", "bytesSaved", "createdAt", "updatedAt"]
+    },
+    "BackupSlot": {
+      "title": "BackupSlot",
+      "description": "Metadata slot backup berputar (maksimal 3 slot: slot_1, slot_2, slot_3).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["slot_1", "slot_2", "slot_3"] },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slotNumber": { "type": "number" },
+        "label": { "type": "string", "maxLength": 160 },
+        "reason": { "type": "string", "enum": ["manual", "pre_archive"] },
+        "archivedYear": { "type": "number" },
+        "createdIso": { "type": "string", "maxLength": 40 },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "sizeBytes": { "type": "number" },
+        "productCount": { "type": "number" },
+        "txCount": { "type": "number" },
+        "customerCount": { "type": "number" },
+        "archiveCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "slotNumber", "label", "reason", "createdIso", "createdBy", "sizeBytes", "productCount", "txCount", "customerCount", "archiveCount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/stores/{storeId}": {
+      "schema": { "$ref": "#/entities/StoreProfile" },
+      "description": "Profil toko & pengaturan tersinkronisasi per pemilik Google."
+    },
+    "/stores/{storeId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Katalog produk inventori toko."
+    },
+    "/stores/{storeId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Transaksi penjualan kasir (JUAL)."
+    },
+    "/stores/{storeId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Database pelanggan & kasbon (mengandung PII)."
+    },
+    "/stores/{storeId}/kasbonPayments/{paymentId}": {
+      "schema": { "$ref": "#/entities/KasbonPayment" },
+      "description": "Riwayat pelunasan kasbon pelanggan."
+    },
+    "/stores/{storeId}/restocks/{restockId}": {
+      "schema": { "$ref": "#/entities/RestockRecord" },
+      "description": "Riwayat pembelian/kulakan stok masuk (BELI)."
+    },
+    "/stores/{storeId}/opnames/{opnameId}": {
+      "schema": { "$ref": "#/entities/StockOpnameRecord" },
+      "description": "Riwayat penyesuaian stok opname."
+    },
+    "/stores/{storeId}/cashEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/CashEntry" },
+      "description": "Entri buku kas harian/bulanan/tahunan."
+    },
+    "/stores/{storeId}/shifts/{shiftId}": {
+      "schema": { "$ref": "#/entities/Shift" },
+      "description": "Shift kasir dan rekonsiliasi laci kas."
+    },
+    "/stores/{storeId}/cashiers/{cashierId}": {
+      "schema": { "$ref": "#/entities/CashierAccount" },
+      "description": "Akun staf kasir tersinkronisasi per pemilik toko."
+    },
+    "/stores/{storeId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/ActiveSession" },
+      "description": "Status sesi kasir aktif untuk pembatasan 1 kasir login bersamaan."
+    },
+    "/stores/{storeId}/archives/{archiveId}": {
+      "schema": { "$ref": "#/entities/YearlyArchive" },
+      "description": "Ringkasan arsip tahunan hemat penyimpanan tersinkronisasi per pemilik toko."
+    },
+    "/stores/{storeId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupSlot" },
+      "description": "Metadata backup berputar maksimal 3 slot (slot_1, slot_2, slot_3)."
+    }
+  }
+}
